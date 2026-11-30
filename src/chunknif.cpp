@@ -153,9 +153,15 @@ static float HalfToFloat(std::uint16_t h)
 {
     const int s = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
     float v;
-    if (e == 0)       v = std::ldexp(float(m), -24);
+    // The e == 0 branch equals std::ldexp(float(m), -24), and the normal branch equals
+    // std::ldexp(float(m + 1024), e - 25): both exact, without the library call (the
+    // normal branch writes the float's bits directly).
+    if (e == 0)       v = float(m) * (1.0f / 16777216.0f);
     else if (e == 31) v = m ? NAN : INFINITY;
-    else              v = std::ldexp(float(m + 1024), e - 25);
+    else {
+        const std::uint32_t bits = (std::uint32_t(e + 112) << 23) | (std::uint32_t(m) << 13);
+        std::memcpy(&v, &bits, 4);
+    }
     return s ? -v : v;
 }
 
@@ -564,6 +570,17 @@ struct W {
     void i32(std::int32_t v)  { raw(&v, 4); }
     void f32(float v)         { raw(&v, 4); }
     void ident9() { for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) f32(r == c ? 1.0f : 0.0f); }
+    // Runs written in one resize: the same bytes the per-element calls write.
+    void seq16(std::uint32_t n) {
+        const std::size_t at = b.size();
+        b.resize(at + 2 * std::size_t(n));
+        for (std::uint32_t i = 0; i < n; ++i) { const std::uint16_t x = std::uint16_t(i); std::memcpy(b.data() + at + 2 * std::size_t(i), &x, 2); }
+    }
+    void rep(const void* p, std::size_t len, std::size_t times) {
+        const std::size_t at = b.size();
+        b.resize(at + len * times);
+        for (std::size_t i = 0; i < times; ++i) std::memcpy(b.data() + at + i * len, p, len);
+    }
     void avxform(std::uint32_t extraFlags = 0) {
         u32(0x0008000Eu | extraFlags);
         f32(0); f32(0); f32(0);
@@ -1220,6 +1237,26 @@ std::vector<std::uint8_t> Build(const Chunk& c, float* massOut)
         }
     }
     constexpr float kHavok = 69.9904f;
+    // ---- the collision's reach, for the placer's floor rule ---------------
+    // The eight corners of the box the hull block below writes, corner for
+    // corner, in game units. The rigid body sits at the root with no offset
+    // (kTplRigidBody's translation is zero and its rotation identity), so these
+    // ARE the collision in the piece's own frame.
+    for (int i = 0; i < 8; ++i) {
+        const float t0 = (i&1) ? hi[0] : lo[0];
+        const float t1 = (i&2) ? hi[1] : lo[1];
+        const float t2 = (i&4) ? hi[2] : lo[2];
+        const float cx = float(t0*E[0][0] + t1*E[0][1] + t2*E[0][2]);
+        const float cy = float(t0*E[1][0] + t1*E[1][1] + t2*E[1][2]);
+        const float cz = float(t0*E[2][0] + t1*E[2][1] + t2*E[2][2]);
+        g_lastBuild.hullZH.push_back(cz);
+        g_lastBuild.hullZH.push_back(std::sqrt(cx*cx + cy*cy));
+    }
+    {
+        float hullRad0 = 0.0f;
+        std::memcpy(&hullRad0, kTplHullHead + 4, 4);
+        g_lastBuild.hullRadius = hullRad0 * kHavok;
+    }
 
     // ---- mass from the chunk's own volume --------------------------------
     // Divergence theorem over the triangles. Exact for a closed mesh, and the
@@ -1606,6 +1643,7 @@ std::vector<std::uint8_t> Build(const Chunk& c, float* massOut)
             w.f32(bc[0]); w.f32(bc[1]); w.f32(bc[2]); w.f32(br);
             w.i32(sRigid ? -1 : (b + 1)); w.i32(shaderBlk); w.i32(alphaOf[s]);
             w.u64(desc);
+            if (sRigid) w.b.reserve(w.b.size() + 8 + vd.size() + sh.tris.size() * 2 + 4);
             if (sRigid) {
                 // numTriangles, numVertices, dataSize, then the geometry, then
                 // particleDataSize. dataSize == nV*vertexSize + nT*6 -- measured
@@ -1636,11 +1674,20 @@ std::vector<std::uint8_t> Build(const Chunk& c, float* massOut)
             w.ident9(); w.f32(-C[0]); w.f32(-C[1]); w.f32(-C[2]); w.f32(1);
             w.f32(bc[0]-C[0]); w.f32(bc[1]-C[1]); w.f32(bc[2]-C[2]); w.f32(br);
             w.u16(std::uint16_t(nV));
-            for (std::uint32_t i = 0; i < nV; ++i) { w.u16(std::uint16_t(i)); w.f32(1.0f); }
+            {   const std::size_t at = w.b.size();
+                w.b.resize(at + 6 * std::size_t(nV));
+                const float one = 1.0f;
+                for (std::uint32_t i = 0; i < nV; ++i) {
+                    const std::uint16_t x = std::uint16_t(i);
+                    std::memcpy(w.b.data() + at + 6 * std::size_t(i), &x, 2);
+                    std::memcpy(w.b.data() + at + 6 * std::size_t(i) + 2, &one, 4);
+                } }
             blocks[b + 2] = std::move(w.b);
         }
         {   W w;
             w.u32(1);
+            w.b.reserve(4 + 4 + 4 + 8 + vd.size() + 12 + 1 + 2 * std::size_t(nV) + 1 + 16 * std::size_t(nV) + 1
+                        + sh.tris.size() * 2 + 1 + 4 * std::size_t(nV) + 2 + 8 + sh.tris.size() * 2);
             w.u32(std::uint32_t(vd.size()));
             w.u32(vsz);
             w.u64(desc);
@@ -1649,13 +1696,15 @@ std::vector<std::uint8_t> Build(const Chunk& c, float* massOut)
             w.u16(1); w.u16(0); w.u16(4);
             w.u16(0);
             w.u8(1);
-            for (std::uint32_t i = 0; i < nV; ++i) w.u16(std::uint16_t(i));
+            w.seq16(nV);
             w.u8(1);
-            for (std::uint32_t i = 0; i < nV; ++i) { w.f32(1); w.f32(0); w.f32(0); w.f32(0); }
+            {   const float one[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+                w.rep(one, 16, nV); }
             w.u8(1);
             w.raw(sh.tris.data(), sh.tris.size() * 2);
             w.u8(1);
-            for (std::uint32_t i = 0; i < nV * 4; ++i) w.u8(0);
+            {   const std::uint8_t z = 0;
+                w.rep(&z, 1, std::size_t(nV) * 4); }
             w.u16(0);
             w.u64(desc);
             w.raw(sh.tris.data(), sh.tris.size() * 2);
@@ -1916,6 +1965,1089 @@ std::vector<std::uint8_t> Build(const Chunk& c, float* massOut)
     f.u32(std::uint32_t(strs.size())); f.u32(maxLen);
     for (const std::string& s : strs) { f.u32(std::uint32_t(s.size())); f.raw(s.data(), s.size()); }
     f.u32(0);
+    {   std::size_t total = f.b.size() + 8;
+        for (int i = 0; i < nBlocks; ++i) total += blocks[i].size();
+        f.b.reserve(total); }
+    for (int i = 0; i < nBlocks; ++i) f.raw(blocks[i].data(), blocks[i].size());
+    f.u32(1); f.i32(0);
+    return std::move(f.b);
+}
+
+// ================================================== ARTICULATED MULTI-JOINT SHARDS
+//
+// For severed sections spanning >= 2 anatomical segments (e.g. UpperArm->Forearm->Hand,
+// Thigh->Calf->Foot, Pelvis/Chest + Head/Arms/Legs), emits a connected NiNode
+// bone hierarchy initialized in the victim's live pose at cut time, per-segment
+// bhkRigidBody (layer 19 L_DEBRIS_SMALL, quality 3 DEBRIS) with oriented local
+// convex hulls, real bhkRagdollConstraint (169B) / bhkLimitedHingeConstraint (157B)
+// links matching the skeleton's own physics, and multi-bone skinned geometry.
+// Single-part shards never enter here and stay on Build()'s fast path.
+namespace {
+
+inline void MatMul(const float A[9], const float B[9], float out[9])
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            out[r*3 + c] = A[r*3+0]*B[0*3+c] + A[r*3+1]*B[1*3+c] + A[r*3+2]*B[2*3+c];
+}
+inline void MatTMul(const float A[9], const float B[9], float out[9])
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            out[r*3 + c] = A[0*3+r]*B[0*3+c] + A[1*3+r]*B[1*3+c] + A[2*3+r]*B[2*3+c];
+}
+inline void MatVec(const float A[9], const float v[3], float out[3])
+{
+    out[0] = A[0]*v[0] + A[1]*v[1] + A[2]*v[2];
+    out[1] = A[3]*v[0] + A[4]*v[1] + A[5]*v[2];
+    out[2] = A[6]*v[0] + A[7]*v[1] + A[8]*v[2];
+}
+inline void MatTVec(const float A[9], const float v[3], float out[3])
+{
+    out[0] = A[0]*v[0] + A[3]*v[1] + A[6]*v[2];
+    out[1] = A[1]*v[0] + A[4]*v[1] + A[7]*v[2];
+    out[2] = A[2]*v[0] + A[5]*v[1] + A[8]*v[2];
+}
+inline void Norm3(float v[3])
+{
+    const float L = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    if (L > 1e-8f) { v[0] /= L; v[1] /= L; v[2] /= L; }
+    else { v[0] = 1.0f; v[1] = 0.0f; v[2] = 0.0f; }
+}
+inline float Dot3(const float a[3], const float b[3])
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+inline void Cross3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1]*b[2] - a[2]*b[1];
+    out[1] = a[2]*b[0] - a[0]*b[2];
+    out[2] = a[0]*b[1] - a[1]*b[0];
+}
+inline void OrthonormalizeBasis(float u0[3], float u1[3], float u2[3])
+{
+    Norm3(u0);
+    const float d01 = Dot3(u0, u1);
+    u1[0] -= u0[0]*d01; u1[1] -= u0[1]*d01; u1[2] -= u0[2]*d01;
+    Norm3(u1);
+    Cross3(u0, u1, u2);
+    Norm3(u2);
+}
+inline void MatToQuat(const float R[9], float q[4])
+{
+    const float tr = R[0] + R[4] + R[8];
+    if (tr > 0.0f) {
+        const float s = 2.0f * std::sqrt(tr + 1.0f);
+        q[3] = 0.25f * s;
+        q[0] = (R[7] - R[5]) / s;
+        q[1] = (R[2] - R[6]) / s;
+        q[2] = (R[3] - R[1]) / s;
+    } else if (R[0] >= R[4] && R[0] >= R[8]) {
+        const float s = 2.0f * std::sqrt(std::max(1e-8f, 1.0f + R[0] - R[4] - R[8]));
+        q[3] = (R[7] - R[5]) / s;
+        q[0] = 0.25f * s;
+        q[1] = (R[1] + R[3]) / s;
+        q[2] = (R[2] + R[6]) / s;
+    } else if (R[4] >= R[8]) {
+        const float s = 2.0f * std::sqrt(std::max(1e-8f, 1.0f + R[4] - R[0] - R[8]));
+        q[3] = (R[2] - R[6]) / s;
+        q[0] = (R[1] + R[3]) / s;
+        q[1] = 0.25f * s;
+        q[2] = (R[5] + R[7]) / s;
+    } else {
+        const float s = 2.0f * std::sqrt(std::max(1e-8f, 1.0f + R[8] - R[0] - R[4]));
+        q[3] = (R[3] - R[1]) / s;
+        q[0] = (R[2] + R[6]) / s;
+        q[1] = (R[5] + R[7]) / s;
+        q[2] = 0.25f * s;
+    }
+    const float n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+    if (n > 1e-8f) { q[0] /= n; q[1] /= n; q[2] /= n; q[3] /= n; }
+    else { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; }
+}
+
+struct JointSpec {
+    bool  hinge = false; // false = bhkRagdollConstraint, true = bhkLimitedHingeConstraint
+    float uA0[3], uA1[3], uA2[3];
+    // Ragdoll: cone, fl1, fl2, fl3, fl4, fric. Hinge: minA, maxA, fric.
+    float p[6];
+};
+
+// Exact skeleton joint axes and limits (read from the game's skeleton.nif).
+// Part numbering matches lattice.h:
+//   1 Head, 2 Chest, 3 Abdomen,
+//   4 LUpperArm, 5 LForearm, 6 LHand, 7 RUpperArm, 8 RForearm, 9 RHand,
+//  10 LThigh, 11 LCalf, 12 LFoot, 13 RThigh, 14 RCalf, 15 RFoot.
+static JointSpec GetJointSpec(int childPart, int parentPart)
+{
+    JointSpec J{};
+    auto setVec = [](float dst[3], float x, float y, float z) { dst[0]=x; dst[1]=y; dst[2]=z; };
+    if ((childPart == 5 && parentPart == 4) || (childPart == 8 && parentPart == 7)) {
+        // Elbow: LForearm->LUpperArm, RForearm->RUpperArm
+        J.hinge = true;
+        setVec(J.uA0, -1.0f, 0.0f, 0.0f);
+        setVec(J.uA1,  0.0f, 0.0f, 1.0f);
+        setVec(J.uA2,  0.0f, 1.0f, 0.0f);
+        J.p[0] = 0.0f; J.p[1] = 1.9199f; J.p[2] = 0.45f;
+    } else if (childPart == 6 && parentPart == 5) {
+        // Left wrist
+        J.hinge = true;
+        setVec(J.uA0, 1.0f, 0.0f, 0.0f);
+        setVec(J.uA1, 0.0f, 1.0f, 0.0f);
+        setVec(J.uA2, 0.0f, 0.0f, 1.0f);
+        J.p[0] = -0.0873f; J.p[1] = 0.3491f; J.p[2] = 0.45f;
+    } else if (childPart == 9 && parentPart == 8) {
+        // Right wrist
+        J.hinge = true;
+        setVec(J.uA0,  0.984808f, 0.173648f, 0.0f);
+        setVec(J.uA1, -0.173648f, 0.984808f, 0.0f);
+        setVec(J.uA2,  0.0f,      0.0f,      1.0f);
+        J.p[0] = -0.0873f; J.p[1] = 0.3491f; J.p[2] = 0.45f;
+    } else if ((childPart == 11 && parentPart == 10) || (childPart == 14 && parentPart == 13)) {
+        // Knee: LCalf->LThigh, RCalf->RThigh
+        J.hinge = true;
+        setVec(J.uA0, -1.0f, 0.0f, 0.0f);
+        setVec(J.uA1,  0.0f, 0.0f, 1.0f);
+        setVec(J.uA2,  0.0f, 1.0f, 0.0f);
+        J.p[0] = -1.9199f; J.p[1] = 0.0f; J.p[2] = 0.45f;
+    } else if ((childPart == 12 && parentPart == 11) || (childPart == 15 && parentPart == 14)) {
+        // Ankle: LFoot->LCalf, RFoot->RCalf
+        J.hinge = true;
+        setVec(J.uA0, -1.0f, 0.0f,  0.0f);
+        setVec(J.uA1,  0.0f, 1.0f,  0.0f);
+        setVec(J.uA2,  0.0f, 0.0f, -1.0f);
+        J.p[0] = -0.5959f; J.p[1] = 0.0628f; J.p[2] = 0.45f;
+    } else if (childPart == 4 && parentPart == 2) {
+        // Left shoulder
+        J.hinge = false;
+        setVec(J.uA0, 0.542203f,  0.036317f,  0.839462f);
+        setVec(J.uA1, 0.036317f, -0.999145f,  0.019768f);
+        setVec(J.uA2, 0.839462f,  0.019768f, -0.543058f);
+        J.p[0] = 1.0472f; J.p[1] = -1.3051f; J.p[2] = 0.0873f; J.p[3] = -0.15f; J.p[4] = 0.50f; J.p[5] = 6.0f;
+    } else if (childPart == 7 && parentPart == 2) {
+        // Right shoulder
+        J.hinge = false;
+        setVec(J.uA0, -0.454957f,  0.060921f, 0.888427f);
+        setVec(J.uA1, -0.013288f, -0.998010f, 0.061631f);
+        setVec(J.uA2,  0.890414f,  0.016234f, 0.454862f);
+        J.p[0] = 1.0472f; J.p[1] = -1.3051f; J.p[2] = 0.0800f; J.p[3] = -0.15f; J.p[4] = 0.50f; J.p[5] = 6.0f;
+    } else if (childPart == 10 && parentPart == 3) {
+        // Left hip
+        J.hinge = false;
+        setVec(J.uA0,  0.0f,  0.0f, 1.0f);
+        setVec(J.uA1, -1.0f,  0.0f, 0.0f);
+        setVec(J.uA2,  0.0f, -1.0f, 0.0f);
+        J.p[0] = 0.7854f; J.p[1] = -0.50f; J.p[2] = 0.50f; J.p[3] = -0.80f; J.p[4] = 0.80f; J.p[5] = 6.0f;
+    } else if (childPart == 13 && parentPart == 3) {
+        // Right hip
+        J.hinge = false;
+        setVec(J.uA0, 0.0f, 0.0f, 1.0f);
+        setVec(J.uA1, 1.0f, 0.0f, 0.0f);
+        setVec(J.uA2, 0.0f, 1.0f, 0.0f);
+        J.p[0] = 0.7854f; J.p[1] = -0.50f; J.p[2] = 0.50f; J.p[3] = -0.80f; J.p[4] = 0.80f; J.p[5] = 6.0f;
+    } else if (childPart == 2 && parentPart == 3) {
+        // Waist / Spine (Chest -> Abdomen)
+        J.hinge = false;
+        setVec(J.uA0,  0.0f, 0.0f, 1.0f);
+        setVec(J.uA1,  0.0f, 1.0f, 0.0f);
+        setVec(J.uA2, -1.0f, 0.0f, 0.0f);
+        J.p[0] = 0.35f; J.p[1] = -0.45f; J.p[2] = 0.45f; J.p[3] = -0.25f; J.p[4] = 0.25f; J.p[5] = 8.0f;
+    } else if (childPart == 1 && (parentPart == 2 || parentPart == 3)) {
+        // Neck/Head
+        J.hinge = false;
+        setVec(J.uA0, 0.0f, 0.0f, 1.0f);
+        setVec(J.uA1, 1.0f, 0.0f, 0.0f);
+        setVec(J.uA2, 0.0f, 1.0f, 0.0f);
+        J.p[0] = 0.55f; J.p[1] = -0.52f; J.p[2] = 0.52f; J.p[3] = -0.50f; J.p[4] = 0.50f; J.p[5] = 6.0f;
+    } else {
+        // Fallback connected ragdoll joint
+        J.hinge = false;
+        setVec(J.uA0, 0.0f, 0.0f, 1.0f);
+        setVec(J.uA1, 1.0f, 0.0f, 0.0f);
+        setVec(J.uA2, 0.0f, 1.0f, 0.0f);
+        J.p[0] = 0.85f; J.p[1] = -0.50f; J.p[2] = 0.50f; J.p[3] = -0.50f; J.p[4] = 0.50f; J.p[5] = 4.0f;
+    }
+    return J;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> BuildArticulated(const Chunk& c, const ArticPose& pose,
+                                           float* massOut, int* outBones, int* outJoints)
+{
+    if (outBones) *outBones = 0;
+    if (outJoints) *outJoints = 0;
+    if (pose.bones.size() < 2) return Build(c, massOut);
+
+    std::vector<Shape> shapes = c.shapes;
+    g_lastBuild = BuildStat{};
+
+    if (g_faceDedup) {
+        std::vector<Shape> kept;
+        kept.reserve(shapes.size());
+        for (Shape& s : shapes) {
+            bool dup = false;
+            if (s.accessory)
+                for (const Shape& k : kept) {
+                    if (!k.accessory) continue;
+                    if (k.desc != s.desc || k.vsize != s.vsize || k.feature != s.feature
+                        || k.hasMatTint != s.hasMatTint || k.skin != s.skin || k.face != s.face
+                        || k.layer != s.layer || k.solid != s.solid || k.blood != s.blood) continue;
+                    if (s.hasMatTint && (k.matTint[0] != s.matTint[0] || k.matTint[1] != s.matTint[1]
+                                         || k.matTint[2] != s.matTint[2])) continue;
+                    if (k.vdata != s.vdata || k.tris != s.tris || k.tex != s.tex || k.liveTex != s.liveTex) continue;
+                    dup = true;
+                    break;
+                }
+            if (dup) { ++g_lastBuild.dedup; continue; }
+            kept.push_back(std::move(s));
+        }
+        shapes.swap(kept);
+    }
+    Solidify(shapes, c.rindWorn);
+    for (Shape& s : shapes) {
+        const bool needNormals = s.accessory && !(s.desc & (std::uint64_t(1) << 47)) && UVOff(s.desc) != 8;
+        const bool needSkin    = (SkinOff(s.desc) + 12u > s.vsize) || ((s.desc & (std::uint64_t(1) << 50)) == 0);
+        if ((needNormals || needSkin) && UVOff(s.desc) != 8) {
+            const std::uint64_t before = s.desc;
+            ToMeat(s);
+            if (s.accessory && s.desc != before) ++g_lastBuild.normals;
+        }
+    }
+    ++g_uniqSeq;
+    const std::size_t nShapes = shapes.size();
+    if (!nShapes) { g_lastBuild.why = "it holds no shapes"; return {}; }
+    if (nShapes > kShapeCeiling) { g_lastBuild.why = "more shapes than the ceiling"; return {}; }
+    for (const Shape& s : shapes)
+        if (!s.vsize || s.vdata.size() % s.vsize) { g_lastBuild.why = "a shape whose records do not divide by its stride"; return {}; }
+
+    const std::size_t K = pose.bones.size();
+    if (K > 64) { g_lastBuild.why = "too many articulated bones"; return {}; }
+
+    // Count dominant-bone vertices across all shapes so we know which bones have real geometry.
+    std::vector<std::uint32_t> boneVertCount(K, 0);
+    for (const Shape& sh : shapes) {
+        const std::uint32_t so = SkinOff(sh.desc);
+        if (so + 12 > sh.vsize) continue;
+        const std::uint32_t nV = std::uint32_t(sh.vdata.size() / sh.vsize);
+        for (std::uint32_t v = 0; v < nV; ++v) {
+            const std::uint8_t* rec = sh.vdata.data() + std::size_t(v) * sh.vsize;
+            const std::uint16_t* wh = reinterpret_cast<const std::uint16_t*>(rec + so);
+            const std::uint8_t*  bi = rec + so + 8;
+            float bestW = -1.0f;
+            std::size_t bestB = 0;
+            for (int k = 0; k < 4; ++k) {
+                const float w = HalfToFloat(wh[k]);
+                if (w > bestW && bi[k] < K) { bestW = w; bestB = bi[k]; }
+            }
+            if (bestW > 0.0f) ++boneVertCount[bestB];
+        }
+    }
+    int activeBonesWithVerts = 0;
+    for (std::size_t b = 0; b < K; ++b) if (boneVertCount[b] > 0) ++activeBonesWithVerts;
+    if (activeBonesWithVerts < 2) {
+        // Only one bone actually owns vertices; single-body fast path is exact.
+        return Build(c, massOut);
+    }
+
+    constexpr float kHavok = 69.9904f;
+    // ---- Compute model-space transforms (M_i, P_i) for each bone ---------
+    // P_i = spawnR^T * (liveT_i - liveT_0), M_i = spawnR^T * liveR_i
+    const float* rootLiveT = pose.bones[0].liveT;
+    struct BoneModel {
+        float M[9];
+        float P[3];
+        float skinToBoneR[9];
+        float skinToBoneT[3];
+        float localVertMin[3];
+        float localVertMax[3];
+        std::vector<float> localPts; // x,y,z in bone local frame for OBB
+        float hullE[3][3];
+        float hullLo[3];
+        float hullHi[3];
+        float com[3];
+        float mass = 4.0f;
+        float inertia[3] = {0.05f, 0.05f, 0.05f};
+        float bsCenter[3] = {0,0,0};
+        float bsRad = 5.0f;
+    };
+    std::vector<BoneModel> bm(K);
+    for (std::size_t i = 0; i < K; ++i) {
+        const ArticBone& ab = pose.bones[i];
+        MatTMul(pose.spawnR, ab.liveR, bm[i].M);
+        const float dT[3] = { ab.liveT[0] - rootLiveT[0], ab.liveT[1] - rootLiveT[1], ab.liveT[2] - rootLiveT[2] };
+        MatTVec(pose.spawnR, dT, bm[i].P);
+        // skinToBone = (bindR^T, -bindR^T * bindT)
+        for (int r = 0; r < 3; ++r)
+            for (int col = 0; col < 3; ++col)
+                bm[i].skinToBoneR[r*3 + col] = ab.bindR[col*3 + r];
+        float negT[3] = { -ab.bindT[0], -ab.bindT[1], -ab.bindT[2] };
+        MatVec(bm[i].skinToBoneR, negT, bm[i].skinToBoneT);
+        for (int a = 0; a < 3; ++a) { bm[i].localVertMin[a] = 1e30f; bm[i].localVertMax[a] = -1e30f; }
+    }
+
+    // Gather vertices per dominant bone in bone local frame for per-bone OBB & mass
+    for (const Shape& sh : shapes) {
+        if (sh.blood) continue;
+        const std::uint32_t so = SkinOff(sh.desc);
+        if (so + 12 > sh.vsize) continue;
+        const std::uint32_t nV = std::uint32_t(sh.vdata.size() / sh.vsize);
+        for (std::uint32_t v = 0; v < nV; ++v) {
+            const std::uint8_t* rec = sh.vdata.data() + std::size_t(v) * sh.vsize;
+            const std::uint16_t* wh = reinterpret_cast<const std::uint16_t*>(rec + so);
+            const std::uint8_t*  bi = rec + so + 8;
+            float bestW = -1.0f;
+            std::size_t bestB = 0;
+            for (int k = 0; k < 4; ++k) {
+                const float w = HalfToFloat(wh[k]);
+                if (w > bestW && bi[k] < K) { bestW = w; bestB = bi[k]; }
+            }
+            float bp[3], lp[3];
+            PosOf(rec, sh.desc, bp);
+            MatVec(bm[bestB].skinToBoneR, bp, lp);
+            lp[0] += bm[bestB].skinToBoneT[0];
+            lp[1] += bm[bestB].skinToBoneT[1];
+            lp[2] += bm[bestB].skinToBoneT[2];
+            bm[bestB].localPts.push_back(lp[0]);
+            bm[bestB].localPts.push_back(lp[1]);
+            bm[bestB].localPts.push_back(lp[2]);
+        }
+    }
+
+    float totalMass = 0.0f;
+    for (std::size_t i = 0; i < K; ++i) {
+        BoneModel& B = bm[i];
+        const std::size_t np = B.localPts.size() / 3;
+        if (np >= 4) {
+            double sx=0, sy=0, sz=0;
+            for (std::size_t k = 0; k < np; ++k) {
+                sx += B.localPts[k*3]; sy += B.localPts[k*3+1]; sz += B.localPts[k*3+2];
+            }
+            B.com[0] = float(sx/np); B.com[1] = float(sy/np); B.com[2] = float(sz/np);
+            double cov[3][3] = {}, E[3][3];
+            for (std::size_t k = 0; k < np; ++k) {
+                const double d[3] = { B.localPts[k*3]-B.com[0], B.localPts[k*3+1]-B.com[1], B.localPts[k*3+2]-B.com[2] };
+                for (int a=0; a<3; ++a) for (int b=0; b<3; ++b) cov[a][b] += d[a]*d[b];
+            }
+            Jacobi3(cov, E);
+            for (int a=0; a<3; ++a) for (int b=0; b<3; ++b) B.hullE[a][b] = float(E[a][b]);
+            float lo[3]={1e30f,1e30f,1e30f}, hi[3]={-1e30f,-1e30f,-1e30f};
+            for (std::size_t k = 0; k < np; ++k) {
+                const float d[3] = { B.localPts[k*3], B.localPts[k*3+1], B.localPts[k*3+2] };
+                for (int a=0; a<3; ++a) {
+                    const float t = d[0]*B.hullE[0][a] + d[1]*B.hullE[1][a] + d[2]*B.hullE[2][a];
+                    if (t < lo[a]) lo[a] = t;
+                    if (t > hi[a]) hi[a] = t;
+                }
+            }
+            for (int a=0; a<3; ++a) {
+                if (hi[a] - lo[a] < 3.0f) {
+                    const float mid = 0.5f * (lo[a] + hi[a]);
+                    lo[a] = mid - 1.5f; hi[a] = mid + 1.5f;
+                }
+                B.hullLo[a] = lo[a]; B.hullHi[a] = hi[a];
+            }
+            float maxR2 = 0.0f;
+            for (std::size_t k = 0; k < np; ++k) {
+                const float dx = B.localPts[k*3] - B.com[0];
+                const float dy = B.localPts[k*3+1] - B.com[1];
+                const float dz = B.localPts[k*3+2] - B.com[2];
+                const float r2 = dx*dx + dy*dy + dz*dz;
+                if (r2 > maxR2) maxR2 = r2;
+            }
+            B.bsCenter[0] = B.com[0]; B.bsCenter[1] = B.com[1]; B.bsCenter[2] = B.com[2];
+            B.bsRad = std::max(2.0f, std::sqrt(maxR2));
+        } else {
+            // Minimal fallback box for a sparse bridge bone
+            B.com[0] = B.com[1] = B.com[2] = 0.0f;
+            for (int a=0; a<3; ++a) {
+                for (int b=0; b<3; ++b) B.hullE[a][b] = (a==b) ? 1.0f : 0.0f;
+                B.hullLo[a] = -2.0f; B.hullHi[a] = 2.0f;
+            }
+            B.bsRad = 3.5f;
+        }
+        const float lx = (B.hullHi[0] - B.hullLo[0]) / kHavok;
+        const float ly = (B.hullHi[1] - B.hullLo[1]) / kHavok;
+        const float lz = (B.hullHi[2] - B.hullLo[2]) / kHavok;
+        const float boxVol = lx * ly * lz;
+        float m = float(20.0 * (0.5 * double(boxVol) / 0.0047763));
+        if (m < 2.0f) m = 2.0f;
+        if (m > 40.0f) m = 40.0f;
+        B.mass = m;
+        B.inertia[0] = std::max(0.01f, (m / 12.0f) * (ly*ly + lz*lz));
+        B.inertia[1] = std::max(0.01f, (m / 12.0f) * (lx*lx + lz*lz));
+        B.inertia[2] = std::max(0.01f, (m / 12.0f) * (lx*lx + ly*ly));
+        totalMass += m;
+    }
+    if (massOut) *massOut = totalMass;
+
+    // ---- String & type tables --------------------------------------------
+    std::vector<std::string> strs = { "FleshArtic", "BSX" };
+    std::vector<int> boneStrIdx(K);
+    for (std::size_t i = 0; i < K; ++i) {
+        boneStrIdx[i] = int(strs.size());
+        strs.push_back(pose.bones[i].name);
+    }
+    std::vector<int> physStrIdx(K, -1);
+    for (std::size_t i = 1; i < K; ++i) {
+        char pbuf[16];
+        std::snprintf(pbuf, sizeof(pbuf), "Phys_%02u", unsigned(i));
+        physStrIdx[i] = int(strs.size());
+        strs.push_back(pbuf);
+    }
+    std::vector<int> shapeStrIdx(nShapes);
+    for (std::size_t s = 0; s < nShapes; ++s) {
+        shapeStrIdx[s] = int(strs.size());
+        strs.push_back(shapes[s].name);
+    }
+
+    static const char* kTypes[] = {
+        "BSFadeNode", "BSXFlags", "NiNode", "bhkCollisionObject", "bhkRigidBody",
+        "bhkConvexVerticesShape", "bhkRagdollConstraint", "bhkLimitedHingeConstraint",
+        "BSTriShape", "NiSkinInstance", "NiSkinData", "NiSkinPartition",
+        "BSLightingShaderProperty", "BSShaderTextureSet", "NiAlphaProperty",
+    };
+    enum {
+        tFade, tBSX, tNode, tColl, tRigid, tHull, tRagdoll, tHinge,
+        tTri, tDSI, tSkinD, tSkinP, tShader, tTexSet, tAlpha
+    };
+
+    // Assign block indices (dynamic clutter ragdoll topology matching humanskullfull.nif / trollskull.nif
+    // AND strict vanilla PostLinkObject dependency order: Shape < bhkRigidBody < Constraint < bhkCollisionObject):
+    //   0: BSFadeNode (coll=boneCollBlk[0], targ=0; owns boneNodeBlk[0], physNodeBlk[1..K-1], skinned BSTriShapes)
+    //   1: BSXFlags (202)
+    //   Bone 0: bhkConvexVerticesShape, bhkRigidBody(L19, Q4), bhkCollisionObject(targ=0), boneNodeBlk[0](coll=-1)
+    //   Bone i>=1: physNodeBlk[i](coll=boneCollBlk[i], locT=B.P, locR=Id, ch=[boneNodeBlk[i]]),
+    //              bhkConvexVerticesShape, bhkRigidBody(L19, Q4), Constraint(e0=i, e1=par), bhkCollisionObject(targ=physNodeBlk[i]), boneNodeBlk[i](coll=-1)
+    //   Shape s: BSTriShape, NiSkinInstance (skelRoot=0), NiSkinData, NiSkinPartition, Shader, TexSet (6 blocks)
+    //   Alpha blocks: 0..M
+    std::vector<int> physNodeBlk(K, -1), boneNodeBlk(K), boneCollBlk(K), boneRbBlk(K), boneHullBlk(K), boneConstrBlk(K, -1);
+    std::vector<bool> boneConstrHinge(K, false);
+    int nextBlock = 2;
+    for (std::size_t i = 0; i < K; ++i) {
+        if (i > 0) physNodeBlk[i] = nextBlock++;
+        boneHullBlk[i] = nextBlock++;
+        boneRbBlk[i]   = nextBlock++;
+        if (i > 0) {
+            const int par = (pose.bones[i].parent >= 0 && std::size_t(pose.bones[i].parent) < i) ? pose.bones[i].parent : 0;
+            boneConstrHinge[i] = GetJointSpec(pose.bones[i].part, pose.bones[std::size_t(par)].part).hinge;
+            boneConstrBlk[i] = nextBlock++;
+        }
+        boneCollBlk[i] = nextBlock++;
+        boneNodeBlk[i] = nextBlock++;
+    }
+    std::vector<int> shapeBase(nShapes);
+    for (std::size_t s = 0; s < nShapes; ++s) {
+        shapeBase[s] = nextBlock;
+        nextBlock += 6;
+    }
+
+    bool anyBlood = false;
+    for (const Shape& sh : shapes) if (sh.blood) anyBlood = true;
+    const int alphaBase = nextBlock;
+    std::vector<std::pair<std::uint16_t, std::uint8_t>> alphaPairs;
+    std::vector<int> alphaOf(nShapes, -1);
+    auto alphaSlot = [&](std::uint16_t fl, std::uint8_t thr) -> int {
+        for (std::size_t i = 0; i < alphaPairs.size(); ++i)
+            if (alphaPairs[i].first == fl && alphaPairs[i].second == thr) return alphaBase + int(i);
+        alphaPairs.emplace_back(fl, thr);
+        return alphaBase + int(alphaPairs.size()) - 1;
+    };
+    if (anyBlood)
+        for (std::size_t s = 0; s < nShapes; ++s)
+            if (shapes[s].blood) alphaOf[s] = alphaSlot(0x12EC, 40);
+    if (g_faceCutout == 1)
+        for (std::size_t s = 0; s < nShapes; ++s)
+            if (!shapes[s].blood && shapes[s].accessory && shapes[s].feature == 6) {
+                alphaOf[s] = alphaSlot(0x12EC, 128);
+                ++g_lastBuild.cutout;
+            }
+
+    const int nBlocks = alphaBase + int(alphaPairs.size());
+    std::vector<std::uint16_t> tidx(nBlocks);
+    std::vector<std::vector<std::uint8_t>> blocks(nBlocks);
+    tidx[0] = tFade; tidx[1] = tBSX;
+    for (std::size_t i = 0; i < K; ++i) {
+        if (i > 0) tidx[physNodeBlk[i]] = tNode;
+        tidx[boneNodeBlk[i]] = tNode;
+        tidx[boneCollBlk[i]] = tColl;
+        tidx[boneRbBlk[i]]   = tRigid;
+        tidx[boneHullBlk[i]] = tHull;
+        if (i > 0) tidx[boneConstrBlk[i]] = boneConstrHinge[i] ? tHinge : tRagdoll;
+    }
+    for (std::size_t s = 0; s < nShapes; ++s) {
+        const int b = shapeBase[s];
+        tidx[b] = tTri; tidx[b+1] = tDSI; tidx[b+2] = tSkinD; tidx[b+3] = tSkinP;
+        tidx[b+4] = tShader; tidx[b+5] = tTexSet;
+    }
+    for (std::size_t i = 0; i < alphaPairs.size(); ++i) {
+        tidx[alphaBase + int(i)] = tAlpha;
+        W w; w.i32(-1); w.u32(0); w.i32(-1); w.u16(alphaPairs[i].first); w.u8(alphaPairs[i].second);
+        blocks[alphaBase + int(i)] = std::move(w.b);
+    }
+
+    {   // Block 0: BSFadeNode root (coll=boneCollBlk[0]) -> owns [boneNodeBlk[0], physNodeBlk[1..K-1], shapeBase[0..nShapes-1]]
+        W w;
+        w.i32(0); w.u32(1); w.i32(1); w.i32(-1);
+        w.avxform();
+        w.i32(boneCollBlk[0]);
+        w.u32(std::uint32_t(K + nShapes));
+        w.i32(boneNodeBlk[0]);
+        for (std::size_t i = 1; i < K; ++i) w.i32(physNodeBlk[i]);
+        for (std::size_t s = 0; s < nShapes; ++s) w.i32(shapeBase[s]);
+        w.u32(0);
+        blocks[0] = std::move(w.b);
+    }
+    {   // Block 1: BSXFlags 202 = Havok|Complex|Dynamic|Articulated (matches humanskullfull/trollskull)
+        W w; w.i32(1); w.u32(202); blocks[1] = std::move(w.b);
+    }
+
+    for (std::size_t i = 0; i < K; ++i) {
+        const BoneModel& B = bm[i];
+        const int par = (i == 0) ? -1 : ((pose.bones[i].parent >= 0 && std::size_t(pose.bones[i].parent) < i) ? pose.bones[i].parent : 0);
+
+        // Physics driver NiNode for child bones (locT = B.P, locR = Identity, coll = boneCollBlk[i])
+        if (i > 0) {
+            W w;
+            w.i32(physStrIdx[i]); w.u32(0); w.i32(-1);
+            w.u32(0x0008000Eu);
+            w.f32(B.P[0]); w.f32(B.P[1]); w.f32(B.P[2]);
+            w.ident9();
+            w.f32(1.0f);
+            w.i32(boneCollBlk[i]);
+            w.u32(1);
+            w.i32(boneNodeBlk[i]);
+            w.u32(0);
+            blocks[physNodeBlk[i]] = std::move(w.b);
+        }
+        // Skin/telemetry bone NiNode (locT = (0,0,0), locR = B.M, coll = -1)
+        {
+            W w;
+            w.i32(boneStrIdx[i]); w.u32(0); w.i32(-1);
+            w.u32(0x0008000Eu);
+            w.f32(0.0f); w.f32(0.0f); w.f32(0.0f);
+            for (int k = 0; k < 9; ++k) w.f32(B.M[k]);
+            w.f32(1.0f);
+            w.i32(-1);
+            w.u32(0);
+            w.u32(0);
+            blocks[boneNodeBlk[i]] = std::move(w.b);
+        }
+        // bhkCollisionObject (targ = i==0 ? 0 : physNodeBlk[i])
+        {
+            W w;
+            w.i32(i == 0 ? 0 : physNodeBlk[i]);
+            w.u16(0x81);
+            w.i32(boneRbBlk[i]);
+            blocks[boneCollBlk[i]] = std::move(w.b);
+        }
+        // bhkConvexVerticesShape rotated by B.M into phys/BSFadeNode frame (where rigid body q = Identity)
+        float hullE_phys[3][3];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                hullE_phys[r][c] = B.M[r*3 + 0]*B.hullE[0][c] + B.M[r*3 + 1]*B.hullE[1][c] + B.M[r*3 + 2]*B.hullE[2][c];
+        {
+            W w;
+            std::uint8_t hullHdr[32];
+            std::memcpy(hullHdr, kTplHullHead, sizeof(hullHdr));
+            const float hullRad = 0.02f;
+            std::memcpy(hullHdr + 4, &hullRad, 4);
+            w.raw(hullHdr, sizeof(hullHdr));
+            w.u32(8);
+            for (int vi = 0; vi < 8; ++vi) {
+                const float t0 = (vi & 1) ? B.hullHi[0] : B.hullLo[0];
+                const float t1 = (vi & 2) ? B.hullHi[1] : B.hullLo[1];
+                const float t2 = (vi & 4) ? B.hullHi[2] : B.hullLo[2];
+                w.f32((t0*hullE_phys[0][0] + t1*hullE_phys[0][1] + t2*hullE_phys[0][2]) / kHavok);
+                w.f32((t0*hullE_phys[1][0] + t1*hullE_phys[1][1] + t2*hullE_phys[1][2]) / kHavok);
+                w.f32((t0*hullE_phys[2][0] + t1*hullE_phys[2][1] + t2*hullE_phys[2][2]) / kHavok);
+                w.f32(0.0f);
+                // The same corner in the piece's root frame, for the placer's
+                // floor rule: this body's node sits at B.P under the root with
+                // no rotation of its own (bone 0's B.P is zero).
+                const float cx = B.P[0] + (t0*hullE_phys[0][0] + t1*hullE_phys[0][1] + t2*hullE_phys[0][2]);
+                const float cy = B.P[1] + (t0*hullE_phys[1][0] + t1*hullE_phys[1][1] + t2*hullE_phys[1][2]);
+                const float cz = B.P[2] + (t0*hullE_phys[2][0] + t1*hullE_phys[2][1] + t2*hullE_phys[2][2]);
+                g_lastBuild.hullZH.push_back(cz);
+                g_lastBuild.hullZH.push_back(std::sqrt(cx*cx + cy*cy));
+            }
+            if (hullRad * kHavok > g_lastBuild.hullRadius) g_lastBuild.hullRadius = hullRad * kHavok;
+            w.u32(6);
+            for (int a = 0; a < 3; ++a)
+                for (int sgn = 0; sgn < 2; ++sgn) {
+                    const float s2 = sgn ? 1.0f : -1.0f;
+                    w.f32(s2 * hullE_phys[0][a]); w.f32(s2 * hullE_phys[1][a]); w.f32(s2 * hullE_phys[2][a]);
+                    w.f32((sgn ? -B.hullHi[a] : B.hullLo[a]) / kHavok);
+                }
+            blocks[boneHullBlk[i]] = std::move(w.b);
+        }
+        // bhkRigidBody (250 + 4*nC bytes, laid out as in the game's humanskullfull, trollskull and desecratedstormcloak meshes)
+        {
+            std::vector<std::uint8_t> rb(kTplRigidBody, kTplRigidBody + sizeof(kTplRigidBody));
+            const std::int32_t shpRef = boneHullBlk[i];
+            std::memcpy(rb.data() + 0, &shpRef, 4);
+            // Clean havokFilter (+4) and havokFilterCopy (+36): layer 19 (L_DEBRIS_SMALL), part 0 and the
+            // Linked Group bit (0x80) clear. Measured in game: the engine gives every body of one piece the
+            // same collision group, and with that bit clear the bodies of one piece do not collide with
+            // each other (their boxes pass through each other), so each limb collides with the world and
+            // only its joints hold it to the rest of the piece. Each hull is a box round the vertices that
+            // follow its bone, so in the pose of the cut the boxes of limbs that meet (spine and thigh,
+            // head and upper arm) already overlap. With the bit set they collided, and the solver pushed
+            // them apart against the joints, holding waists and necks open and feeding energy into pieces
+            // that should settle. The price is that one limb can sink into another limb of the same piece.
+            const std::uint8_t hf[4] = { 19u, 0u, 0u, 0u };
+            std::memcpy(rb.data() + 4,  hf, 4);
+            std::memcpy(rb.data() + 36, hf, 4);
+            static const std::uint8_t kZero4[4]   = { 0, 0, 0, 0 };
+            static const std::uint8_t kResp4[4]   = { 1, 0, 0, 0 };
+            static const std::uint8_t kBroad4[4]  = { 1, 0, 0xFF, 0xFF };
+            static const std::uint8_t kTail16[16] = { 0,0,3,0, 0,0,0,0, 0,0,0x80,0x3F, 0,0,0,0 };
+            std::memcpy(rb.data() + 8,   kZero4,  4);
+            std::memcpy(rb.data() + 12,  kResp4,  4);
+            std::memcpy(rb.data() + 28,  kBroad4, 4);
+            std::memcpy(rb.data() + 32,  kZero4,  4);
+            std::memcpy(rb.data() + 40,  kZero4,  4);
+            std::memcpy(rb.data() + 48,  kBroad4, 4);
+            rb[224] = 3;   // MO_SYS_BOX_INERTIA
+            rb[225] = 1;   // DEACTIVATOR_NEVER
+            rb[226] = 2;   // SOLVER_DEACTIVATION_LOW
+            rb[227] = 4;   // MO_QUAL_MOVING (matches 6/6 vanilla articulated ragdolls)
+            std::memcpy(rb.data() + 228, kTail16, 16);
+            const float tr[4] = { B.P[0] / kHavok, B.P[1] / kHavok, B.P[2] / kHavok, 0.0f };
+            const float q[4]  = { 0.0f, 0.0f, 0.0f, 1.0f };
+            std::memcpy(rb.data() + 52, tr, 16);
+            std::memcpy(rb.data() + 68, q, 16);
+            float I_phys[3];
+            for (int a = 0; a < 3; ++a) {
+                I_phys[a] = std::max(0.01f,
+                    hullE_phys[a][0]*hullE_phys[a][0]*B.inertia[0] +
+                    hullE_phys[a][1]*hullE_phys[a][1]*B.inertia[1] +
+                    hullE_phys[a][2]*hullE_phys[a][2]*B.inertia[2]);
+            }
+            std::memcpy(rb.data() + 116, &I_phys[0], 4);
+            std::memcpy(rb.data() + 136, &I_phys[1], 4);
+            std::memcpy(rb.data() + 156, &I_phys[2], 4);
+            float com_phys[3];
+            MatVec(B.M, B.com, com_phys);
+            const float comH[4] = { com_phys[0] / kHavok, com_phys[1] / kHavok, com_phys[2] / kHavok, 0.0f };
+            std::memcpy(rb.data() + 164, comH, 16);
+            std::memcpy(rb.data() + 180, &B.mass, 4);
+            const float linD = 0.15f, angD = 0.25f;
+            std::memcpy(rb.data() + 184, &linD, 4);
+            std::memcpy(rb.data() + 188, &angD, 4);
+            if (i > 0) {
+                const std::uint32_t nC = 1;
+                const std::int32_t cRef = boneConstrBlk[i];
+                std::memcpy(rb.data() + 244, &nC, 4);
+                std::uint8_t flagsTail[2] = { rb[248], rb[249] };
+                rb.resize(254);
+                std::memcpy(rb.data() + 248, &cRef, 4);
+                rb[252] = flagsTail[0]; rb[253] = flagsTail[1];
+            }
+            blocks[boneRbBlk[i]] = std::move(rb);
+        }
+        // Constraint (i > 0): both A and B physics bodies live in BSFadeNode-aligned frame (q = Identity)
+        if (i > 0) {
+            const ArticBone& ab = pose.bones[i];
+            const ArticBone& pb = pose.bones[std::size_t(par)];
+            const BoneModel& P = bm[std::size_t(par)];
+            JointSpec JS = GetJointSpec(ab.part, pb.part);
+
+            float pJ[3];
+            if (ab.hasPivotW) {
+                const float d[3] = { ab.pivotW[0] - rootLiveT[0], ab.pivotW[1] - rootLiveT[1], ab.pivotW[2] - rootLiveT[2] };
+                MatTVec(pose.spawnR, d, pJ);
+            } else {
+                pJ[0] = B.P[0]; pJ[1] = B.P[1]; pJ[2] = B.P[2];
+            }
+            const float pvA[3] = { (pJ[0] - B.P[0]) / kHavok, (pJ[1] - B.P[1]) / kHavok, (pJ[2] - B.P[2]) / kHavok };
+            const float pvB[3] = { (pJ[0] - P.P[0]) / kHavok, (pJ[1] - P.P[1]) / kHavok, (pJ[2] - P.P[2]) / kHavok };
+
+            // Transform JS.uA from child bind frame -> world bind -> parent bind frame -> phys frame (P.M * uB, B.M * uA)
+            float uB0_b[3], uB1_b[3], uB2_b[3], tmp[3];
+            MatVec(ab.bindR, JS.uA0, tmp); MatTVec(pb.bindR, tmp, uB0_b);
+            MatVec(ab.bindR, JS.uA1, tmp); MatTVec(pb.bindR, tmp, uB1_b);
+            MatVec(ab.bindR, JS.uA2, tmp); MatTVec(pb.bindR, tmp, uB2_b);
+
+            float uA0[3], uA1[3], uA2[3], uB0[3], uB1[3], uB2[3];
+            MatVec(B.M, JS.uA0, uA0); MatVec(B.M, JS.uA1, uA1); MatVec(B.M, JS.uA2, uA2);
+            MatVec(P.M, uB0_b,  uB0); MatVec(P.M, uB1_b,  uB1); MatVec(P.M, uB2_b,  uB2);
+            OrthonormalizeBasis(uA0, uA1, uA2);
+            OrthonormalizeBasis(uB0, uB1, uB2);
+
+            // Auto-widen angular limits slightly if live pose starts beyond rest limits (phys R = Identity -> wA = uA, wB = uB)
+            W w;
+            w.u32(2);
+            w.i32(boneRbBlk[i]);
+            w.i32(boneRbBlk[std::size_t(par)]);
+            w.u32(1);
+            auto wVec4 = [&](const float v[3]) { w.f32(v[0]); w.f32(v[1]); w.f32(v[2]); w.f32(0.0f); };
+            wVec4(uA0); wVec4(uA1); wVec4(uA2); wVec4(pvA);
+            wVec4(uB0); wVec4(uB1); wVec4(uB2); wVec4(pvB);
+            if (JS.hinge) {
+                const float curAng = std::atan2(-Dot3(uA2, uB1), Dot3(uA2, uB2));
+                if (curAng < JS.p[0]) JS.p[0] = std::max(-3.10f, curAng - 0.05f);
+                if (curAng > JS.p[1]) JS.p[1] = std::min( 3.10f, curAng + 0.05f);
+                w.f32(JS.p[0]); w.f32(JS.p[1]); w.f32(JS.p[2]);
+                w.u8(0);
+            } else {
+                const float dTw = std::max(-1.0f, std::min(1.0f, Dot3(uA0, uB0)));
+                const float coneAng = std::acos(dTw);
+                if (coneAng > JS.p[0]) JS.p[0] = std::min(1.55f, coneAng + 0.08f);
+                for (int k = 0; k < 6; ++k) w.f32(JS.p[k]);
+                w.u8(0);
+            }
+            blocks[boneConstrBlk[i]] = std::move(w.b);
+        }
+    }
+
+    g_lastBuild.rigid  = false;
+    g_lastBuild.shapes = int(nShapes);
+
+    // ---- Skinned shapes (every shape stays 6-block skinned across K bones) --
+    for (std::size_t s = 0; s < nShapes; ++s) {
+        const Shape& sh = shapes[s];
+        const int b = shapeBase[s];
+        const std::uint32_t nV = std::uint32_t(sh.vdata.size() / sh.vsize);
+        const std::uint32_t nT = std::uint32_t(sh.tris.size() / 3);
+        if (!nV || !nT || nV > 0xFFFF || nT > 0xFFFF) {
+            g_lastBuild.why = "a shape with no triangles, or past 65,535 vertices or triangles";
+            return {};
+        }
+        const std::uint32_t so = SkinOff(sh.desc);
+        if (so + 12 > sh.vsize) {
+            g_lastBuild.why = "a shape whose skin block does not fit its records";
+            return {};
+        }
+
+        const bool haveSkinTex  = sh.tex.size() > 7 && !sh.tex[2].empty() && !sh.tex[7].empty();
+        const bool useFaceGen   = g_faceMaps == 1 && sh.face && FaceGenTexOK(sh.liveTex);
+        const bool hasNormals   = (sh.desc & (std::uint64_t(1) << 47)) != 0;
+        const bool useHair      = g_faceHair >= 1 && sh.accessory && !sh.skin && sh.feature == 6
+                                  && sh.hasMatTint && hasNormals;
+        const bool accMsn       = sh.tex.size() > 1 && sh.tex[1].size() >= 8
+                                  && EndsWithI(sh.tex[1], "_msn.dds");
+        const bool useAccSkin   = g_faceHair >= 2 && sh.accessory && !sh.skin && sh.feature == 5
+                                  && sh.hasMatTint && hasNormals && !accMsn
+                                  && (sh.desc & (std::uint64_t(1) << 49)) == 0;
+        const bool useSkinBlock = sh.skin && haveSkinTex && g_skinShader == 1
+                                  && g_haveTint && !useFaceGen;
+        const bool tintDefault  = g_vcTint && g_haveTint && sh.skin && !useSkinBlock && !useFaceGen
+                                  && (sh.desc & (std::uint64_t(1) << 49)) == 0 && (so + 4u) <= 60u;
+
+        if (sh.skin) ++g_lastBuild.skinShapes;
+        if (tintDefault || useSkinBlock || useFaceGen) ++g_lastBuild.tinted;
+        if (useSkinBlock) ++g_lastBuild.skinBlock;
+        if (useFaceGen) ++g_lastBuild.faceGen;
+        if (useHair) ++g_lastBuild.hairTint;
+        if (useAccSkin) ++g_lastBuild.accSkin;
+
+        // Build vertex buffer: preserve source layout & multi-bone weights/indices,
+        // inserting vertex colour before skinning ONLY if tintDefault (rare S 0 case).
+        std::uint64_t desc = sh.desc;
+        std::uint32_t vsz  = sh.vsize;
+        std::uint32_t dso  = so;
+        if (tintDefault) {
+            // Move skinning block +4 bytes so colour lane fits at `so`
+            dso = so + 4u;
+            vsz = sh.vsize + 4u;
+            desc &= ~(std::uint64_t(0xF) << 24);
+            desc |=  (std::uint64_t((so / 4u) & 0xFu) << 24);
+            desc &= ~(std::uint64_t(0xF) << 28);
+            desc |=  (std::uint64_t((dso / 4u) & 0xFu) << 28);
+            desc &= ~std::uint64_t(0xF);
+            desc |=   std::uint64_t((vsz / 4u) & 0xFu);
+            desc |=  (std::uint64_t(1) << 49);
+        }
+        const float vcol[3] = { SkinVertexColour(0) * g_tintGain,
+                                SkinVertexColour(1) * g_tintGain,
+                                SkinVertexColour(2) * g_tintGain };
+        const std::uint8_t col[4] = { Byte255(vcol[0]), Byte255(vcol[1]), Byte255(vcol[2]), 0xFF };
+        std::vector<std::uint8_t> vd(std::size_t(nV) * vsz, 0);
+
+        // Per-bone vertex weights for NiSkinData AND per-vertex 4-float weights/indices for NiSkinPartition
+        std::vector<std::vector<std::pair<std::uint16_t, float>>> boneVerts(K);
+        std::vector<float> partWeights(std::size_t(nV) * 4, 0.0f);
+        std::vector<std::uint8_t> partIdx(std::size_t(nV) * 4, 0);
+
+        float pxa=1e30f,pxb=-1e30f,pya=1e30f,pyb=-1e30f,pza=1e30f,pzb=-1e30f;
+        for (std::uint32_t i = 0; i < nV; ++i) {
+            const std::uint8_t* src = sh.vdata.data() + std::size_t(i) * sh.vsize;
+            std::uint8_t* dst = vd.data() + std::size_t(i) * vsz;
+            if (tintDefault) {
+                std::memcpy(dst, src, so);
+                std::memcpy(dst + so, col, 4);
+                std::memcpy(dst + dso, src + so, 12);
+            } else {
+                std::memcpy(dst, src, sh.vsize);
+            }
+
+            float p[3];
+            PosOf(src, sh.desc, p);
+            if (p[0]<pxa) pxa=p[0];
+            if (p[0]>pxb) pxb=p[0];
+            if (p[1]<pya) pya=p[1];
+            if (p[1]>pyb) pyb=p[1];
+            if (p[2]<pza) pza=p[2];
+            if (p[2]>pzb) pzb=p[2];
+
+            const std::uint16_t* wh = reinterpret_cast<const std::uint16_t*>(dst + dso);
+            const std::uint8_t*  bi = dst + dso + 8;
+            float w4[4] = { 0, 0, 0, 0 };
+            std::uint8_t b4[4] = { 0, 0, 0, 0 };
+            float wSum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const float w = HalfToFloat(wh[k]);
+                if (w > 1e-6f && bi[k] < K) {
+                    w4[k] = w;
+                    b4[k] = bi[k];
+                    wSum += w;
+                }
+            }
+            if (wSum <= 1e-6f) {
+                // Nearest bone fallback
+                float bestD2 = 1e30f;
+                std::uint8_t bestB = 0;
+                for (std::size_t jb = 0; jb < K; ++jb) {
+                    const float dx = p[0] - pose.bones[jb].bindT[0];
+                    const float dy = p[1] - pose.bones[jb].bindT[1];
+                    const float dz = p[2] - pose.bones[jb].bindT[2];
+                    const float d2 = dx*dx + dy*dy + dz*dz;
+                    if (d2 < bestD2) { bestD2 = d2; bestB = std::uint8_t(jb); }
+                }
+                w4[0] = 1.0f; b4[0] = bestB;
+                wSum = 1.0f;
+            }
+            for (int k = 0; k < 4; ++k) w4[k] /= wSum;
+            std::uint16_t whOut[4] = { HalfOf(w4[0]), HalfOf(w4[1]), HalfOf(w4[2]), HalfOf(w4[3]) };
+            std::memcpy(dst + dso, whOut, 8);
+            std::memcpy(dst + dso + 8, b4, 4);
+            for (int k = 0; k < 4; ++k) {
+                partWeights[std::size_t(i)*4 + k] = w4[k];
+                partIdx[std::size_t(i)*4 + k]     = b4[k];
+                if (w4[k] > 1e-6f) {
+                    // Merge duplicate bone indices on the same vertex if any. Vertices
+                    // are added in order, so this one can only be the bone's last entry.
+                    auto& bv = boneVerts[b4[k]];
+                    if (!bv.empty() && bv.back().first == std::uint16_t(i)) bv.back().second += w4[k];
+                    else bv.emplace_back(std::uint16_t(i), w4[k]);
+                }
+            }
+        }
+        const float bc[3] = { (pxa+pxb)*0.5f, (pya+pyb)*0.5f, (pza+pzb)*0.5f };
+        const float br = 0.5f * std::sqrt((pxb-pxa)*(pxb-pxa) + (pyb-pya)*(pyb-pya) + (pzb-pza)*(pzb-pza));
+
+        // Prune zero-vertex bones per shape (matches desecratedstormcloak.nif) and remap skin indices
+        std::vector<std::size_t> usedBones;
+        std::vector<int> globalToLocal(K, -1);
+        for (std::size_t jb = 0; jb < K; ++jb) {
+            if (!boneVerts[jb].empty()) {
+                globalToLocal[jb] = int(usedBones.size());
+                usedBones.push_back(jb);
+            }
+        }
+        if (usedBones.empty()) {
+            globalToLocal[0] = 0;
+            usedBones.push_back(0);
+            for (std::uint32_t i = 0; i < nV; ++i) {
+                boneVerts[0].emplace_back(std::uint16_t(i), 1.0f);
+                partWeights[std::size_t(i)*4] = 1.0f;
+                partIdx[std::size_t(i)*4] = 0;
+            }
+        }
+        const std::size_t shapeK = usedBones.size();
+        for (std::uint32_t i = 0; i < nV; ++i) {
+            std::uint8_t* dst = vd.data() + std::size_t(i) * vsz;
+            std::uint8_t* bdst = dst + dso + 8;
+            for (int k = 0; k < 4; ++k) {
+                const float w = partWeights[std::size_t(i)*4 + k];
+                const int lb = (w > 1e-6f && partIdx[std::size_t(i)*4 + k] < K)
+                               ? globalToLocal[partIdx[std::size_t(i)*4 + k]] : 0;
+                const std::uint8_t mapped = std::uint8_t(lb >= 0 ? lb : 0);
+                partIdx[std::size_t(i)*4 + k] = mapped;
+                bdst[k] = mapped;
+            }
+        }
+
+        // BSTriShape (b)
+        {
+            W w;
+            w.i32(shapeStrIdx[s]);
+            w.u32(0); w.i32(-1);
+            w.avxform(g_noDecals ? 0x400u : 0u);
+            w.i32(-1);
+            w.f32(bc[0]); w.f32(bc[1]); w.f32(bc[2]); w.f32(br);
+            w.i32(b + 1); w.i32(b + 4); w.i32(alphaOf[s]);
+            w.u64(desc);
+            w.u16(0); w.u16(0);
+            w.u32(0); w.u32(0);
+            blocks[b] = std::move(w.b);
+        }
+        // NiSkinInstance (b + 1) -- skeletonRoot = 0 (BSFadeNode root), only bones with nvw > 0
+        {
+            W w;
+            w.i32(b + 2); w.i32(b + 3); w.i32(0);
+            w.u32(std::uint32_t(shapeK));
+            for (std::size_t jb : usedBones) w.i32(boneNodeBlk[jb]);
+            blocks[b + 1] = std::move(w.b);
+        }
+        // NiSkinData (b + 2)
+        {
+            W w;
+            {   std::size_t n = 36 + 16 + 4 + 1;
+                for (std::size_t jb : usedBones) n += 70 + 6 * boneVerts[jb].size();
+                w.b.reserve(n); }
+            w.ident9(); w.f32(0); w.f32(0); w.f32(0); w.f32(1.0f);
+            w.u32(std::uint32_t(shapeK));
+            w.u8(1); // hasVertexWeights
+            for (std::size_t jb : usedBones) {
+                for (int r = 0; r < 9; ++r) w.f32(bm[jb].skinToBoneR[r]);
+                w.f32(bm[jb].skinToBoneT[0]);
+                w.f32(bm[jb].skinToBoneT[1]);
+                w.f32(bm[jb].skinToBoneT[2]);
+                w.f32(1.0f);
+                w.f32(bm[jb].bsCenter[0]); w.f32(bm[jb].bsCenter[1]); w.f32(bm[jb].bsCenter[2]); w.f32(bm[jb].bsRad);
+                const auto& bv = boneVerts[jb];
+                w.u16(std::uint16_t(bv.size()));
+                {   const std::size_t at = w.b.size();
+                    w.b.resize(at + 6 * bv.size());
+                    std::uint8_t* o = w.b.data() + at;
+                    for (const auto& vw : bv) { std::memcpy(o, &vw.first, 2); std::memcpy(o + 2, &vw.second, 4); o += 6; } }
+            }
+            blocks[b + 2] = std::move(w.b);
+        }
+        // NiSkinPartition (b + 3)
+        {
+            W w;
+            w.b.reserve(4 + 4 + 4 + 8 + vd.size() + 10 + 2 * shapeK + 1 + 2 * std::size_t(nV) + 1
+                        + partWeights.size() * sizeof(float) + 1 + sh.tris.size() * 2 + 1 + partIdx.size() + 2 + 8
+                        + sh.tris.size() * 2);
+            w.u32(1);
+            w.u32(std::uint32_t(vd.size()));
+            w.u32(vsz);
+            w.u64(desc);
+            w.raw(vd.data(), vd.size());
+            w.u16(std::uint16_t(nV)); w.u16(std::uint16_t(nT));
+            w.u16(std::uint16_t(shapeK)); w.u16(0); w.u16(4);
+            for (std::size_t lb = 0; lb < shapeK; ++lb) w.u16(std::uint16_t(lb));
+            w.u8(1);
+            w.seq16(nV);
+            w.u8(1);
+            w.raw(partWeights.data(), partWeights.size() * sizeof(float));
+            w.u8(1);
+            w.raw(sh.tris.data(), sh.tris.size() * 2);
+            w.u8(1);
+            w.raw(partIdx.data(), partIdx.size());
+            w.u16(0);
+            w.u64(desc);
+            w.raw(sh.tris.data(), sh.tris.size() * 2);
+            blocks[b + 3] = std::move(w.b);
+        }
+        // BSLightingShaderProperty (b + 4)
+        {
+            const bool skinTpl = useSkinBlock || useAccSkin;
+            const unsigned char* tpl = useFaceGen ? kTplShaderFaceGen
+                                     : useHair    ? kTplShaderHair
+                                     : skinTpl    ? kTplShaderSkin : kTplShaderDefault;
+            const std::size_t len    = useFaceGen ? sizeof(kTplShaderFaceGen)
+                                     : useHair    ? sizeof(kTplShaderHair)
+                                     : skinTpl    ? sizeof(kTplShaderSkin) : sizeof(kTplShaderDefault);
+            std::vector<std::uint8_t> sp(tpl, tpl + len);
+            if (useFaceGen || useHair || useAccSkin) {
+                std::uint32_t f1 = 0, f2 = 0;
+                std::memcpy(&f1, sp.data() + 16, 4);
+                std::memcpy(&f2, sp.data() + 20, 4);
+                f1 &= ~0x8u;
+                f2 &= ~0x20u;
+                if (useAccSkin) f1 &= ~(1u << 12);
+                std::memcpy(sp.data() + 16, &f1, 4);
+                std::memcpy(sp.data() + 20, &f2, 4);
+            }
+            if (useSkinBlock) {
+                std::uint32_t f2 = 0;
+                std::memcpy(&f2, sp.data() + 20, 4);
+                f2 &= ~0x20u;
+                std::memcpy(sp.data() + 20, &f2, 4);
+            }
+            if (tintDefault || (desc & (std::uint64_t(1) << 49)) != 0) {
+                std::uint32_t f2 = 0;
+                std::memcpy(&f2, sp.data() + 20, 4);
+                f2 |= 0x20u;
+                std::memcpy(sp.data() + 20, &f2, 4);
+            }
+            if (sh.skin && !useSkinBlock) {
+                std::uint32_t f1 = 0;
+                std::memcpy(&f1, sp.data() + 16, 4);
+                f1 |= 1u << 12;
+                std::memcpy(sp.data() + 16, &f1, 4);
+            }
+            if (useSkinBlock && g_haveTint && sp.size() >= 112) {
+                std::memcpy(sp.data() + 100, &g_tint[0], 4);
+                std::memcpy(sp.data() + 104, &g_tint[1], 4);
+                std::memcpy(sp.data() + 108, &g_tint[2], 4);
+            }
+            if ((useSkinBlock || useAccSkin) && g_uniqSkin && sp.size() >= 32) {
+                const float u = float((g_uniqSeq % 1024u) + 1u) * (1.0f / 16777216.0f);
+                std::memcpy(sp.data() + 24, &u, 4);
+            }
+            if ((useHair || useAccSkin) && sp.size() >= 112) {
+                std::memcpy(sp.data() + 100, &sh.matTint[0], 4);
+                std::memcpy(sp.data() + 104, &sh.matTint[1], 4);
+                std::memcpy(sp.data() + 108, &sh.matTint[2], 4);
+            }
+            const std::int32_t ts = b + 5;
+            std::memcpy(sp.data() + 40, &ts, 4);
+            blocks[b + 4] = std::move(sp);
+        }
+        // BSShaderTextureSet (b + 5)
+        {
+            std::vector<std::string> tx(9);
+            for (std::size_t t = 0; t < 9 && t < sh.tex.size(); ++t) tx[t] = sh.tex[t];
+            if (useFaceGen) {
+                for (std::size_t t = 0; t < 9; ++t) tx[t].clear();
+                for (std::size_t t : { 0, 1, 2, 3, 6, 7 }) tx[t] = sh.liveTex[t];
+            } else if (sh.face) {
+                tx[3].clear(); tx[6].clear();
+            }
+            W w; w.u32(9);
+            for (int t = 0; t < 9; ++t) {
+                const std::string& p = tx[std::size_t(t)];
+                w.u32(std::uint32_t(p.size())); w.raw(p.data(), p.size());
+            }
+            blocks[b + 5] = std::move(w.b);
+        }
+    }
+
+    if (outBones)  *outBones  = int(K);
+    if (outJoints) *outJoints = int(K - 1);
+
+    // ---- Serialize NIF 20.2.0.7 u=12/100 ---------------------------------
+    W f;
+    static const char kMagic[] = "Gamebryo File Format, Version 20.2.0.7\n";
+    f.raw(kMagic, sizeof(kMagic) - 1);
+    f.u32(0x14020007);
+    f.u8(1);
+    f.u32(12);
+    f.u32(std::uint32_t(nBlocks));
+    f.u32(100);
+    f.u8(1); f.u8(0);
+    f.u8(1); f.u8(0);
+    f.u8(1); f.u8(0);
+    f.u16(std::uint16_t(sizeof(kTypes)/sizeof(*kTypes)));
+    for (const char* t : kTypes) {
+        const std::uint32_t n = std::uint32_t(std::strlen(t));
+        f.u32(n); f.raw(t, n);
+    }
+    for (int i = 0; i < nBlocks; ++i) f.u16(tidx[i]);
+    for (int i = 0; i < nBlocks; ++i) f.u32(std::uint32_t(blocks[i].size()));
+    std::uint32_t maxLen = 0;
+    for (const std::string& s : strs) if (s.size() > maxLen) maxLen = std::uint32_t(s.size());
+    f.u32(std::uint32_t(strs.size())); f.u32(maxLen);
+    for (const std::string& s : strs) { f.u32(std::uint32_t(s.size())); f.raw(s.data(), s.size()); }
+    f.u32(0);
+    {   std::size_t total = f.b.size() + 8;
+        for (int i = 0; i < nBlocks; ++i) total += blocks[i].size();
+        f.b.reserve(total); }
     for (int i = 0; i < nBlocks; ++i) f.raw(blocks[i].data(), blocks[i].size());
     f.u32(1); f.i32(0);
     return std::move(f.b);

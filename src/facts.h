@@ -174,6 +174,10 @@ constexpr std::uintptr_t kAV_worldBound     = 0xE4;   // NiBound{center 0, radiu
 constexpr std::uintptr_t kAV_boundRadius    = 0xF0;
 constexpr std::uintptr_t kAV_flags          = 0xF4;
 constexpr std::uint32_t  kAV_flagHidden     = 1u << 0;   // NiAVObject::Flag
+// ALWAYS DRAW. NiAVObject::Flag::kAlwaysDraw = 1 << 11 in clib (include/RE/N/NiAVObject.h).
+// MEASURED in game: with it on a piece's root, the engine keeps copying the piece's
+// physics bodies to its nodes while the piece is out of view (see DrawNewStep in flesh.cpp).
+constexpr std::uint32_t  kAV_flagAlwaysDraw = 1u << 11;
 // NO DECALS. NiAVObject::Flag::kNoDecals = 1 << 10 in clib
 // (include/RE/N/NiAVObject.h); NifSkope's NiAVObject flag editor names bit
 // 1024 "No Decals" (src/spells/flags.cpp, niavFlags); the GECK wiki lists it

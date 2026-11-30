@@ -332,9 +332,23 @@ void Lattice::Build(const std::vector<ShapeData>& shapes,
     // hand's width off their thigh, and letting it stand in for skin would give
     // every lump behind it enormous clearance and mark none of them.
     struct SkinPt { float p[3]; std::uint8_t part; };
-    std::map<Key, std::vector<SkinPt>> skinAt;
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            const std::uint64_t h = (std::uint64_t(std::uint32_t(k.x)) * 73856093ULL)
+                                  ^ (std::uint64_t(std::uint32_t(k.y)) * 19349663ULL)
+                                  ^ (std::uint64_t(std::uint32_t(k.z)) * 83492791ULL);
+            return std::size_t(h ^ (h >> 32));
+        }
+    };
+    std::unordered_map<Key, std::vector<SkinPt>, KeyHash> skinAt;
     std::size_t nSkinPts = 0;
     if (clearGain > 0.0f) {
+        std::size_t estSkin = 0;
+        for (std::size_t si = 0; si < shapes.size(); ++si) {
+            const ShapeData& S = shapes[si];
+            if (S.skin && !S.lumpTris && S.verts && S.vsize) estSkin += S.nVerts;
+        }
+        if (estSkin) skinAt.reserve(std::max<std::size_t>(1024u, estSkin / 16u));
         for (std::size_t si = 0; si < shapes.size(); ++si) {
             const ShapeData& S = shapes[si];
             if (!S.skin || S.lumpTris || !S.verts || !S.vsize) continue;
@@ -581,9 +595,13 @@ void Lattice::Build(const std::vector<ShapeData>& shapes,
     insaneTris = insane;
     psay("bin triangles");
     // per-cell centroid and owning bone
+    struct BoneTally { const char* bn; int count; };
     for (auto& [k, C] : cells) {
         double s[3] = {0, 0, 0};
-        std::map<const char*, int> tally;
+        BoneTally tally[32];
+        int nTally = 0;
+        std::map<const char*, int> overflow;
+        bool useOverflow = false;
         for (const TriRef& t : C.tris) {
             const ShapeData& S = shapes[t.shape];
             // A cell's own middle is an average of what is in it, and a lump's
@@ -601,14 +619,40 @@ void Lattice::Build(const std::vector<ShapeData>& shapes,
                     PosOf(S.verts + std::size_t(t.v[q]) * S.vsize, S.desc, p[q]);
                 for (int d = 0; d < 3; ++d) s[d] += (p[0][d] + p[1][d] + p[2][d]) / 3.0;
             }
-            for (int q = 0; q < 3; ++q)
-                if (t.v[q] < S.vertBone.size() && S.vertBone[t.v[q]])
-                    ++tally[S.vertBone[t.v[q]]];
+            for (int q = 0; q < 3; ++q) {
+                if (t.v[q] < S.vertBone.size() && S.vertBone[t.v[q]]) {
+                    const char* bn = S.vertBone[t.v[q]];
+                    if (useOverflow) {
+                        ++overflow[bn];
+                    } else {
+                        bool found = false;
+                        for (int ti = 0; ti < nTally; ++ti) {
+                            if (tally[ti].bn == bn) { ++tally[ti].count; found = true; break; }
+                        }
+                        if (!found) {
+                            if (nTally < 32) {
+                                tally[nTally++] = BoneTally{ bn, 1 };
+                            } else {
+                                useOverflow = true;
+                                for (int ti = 0; ti < nTally; ++ti) overflow[tally[ti].bn] = tally[ti].count;
+                                overflow[bn] = 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
         const double n = double(C.tris.size() ? C.tris.size() : 1);
         C.c[0] = float(s[0] / n); C.c[1] = float(s[1] / n); C.c[2] = float(s[2] / n);
         int best = 0;
-        for (auto& [bn, v] : tally) if (v > best) { best = v; C.bone = bn; }
+        if (useOverflow) {
+            for (const auto& kv : overflow) if (kv.second > best) { best = kv.second; C.bone = kv.first; }
+        } else {
+            for (int ti = 0; ti < nTally; ++ti)
+                if (tally[ti].count > best || (tally[ti].count == best && tally[ti].bn < C.bone)) {
+                    best = tally[ti].count; C.bone = tally[ti].bn;
+                }
+        }
         // Cached here and nowhere else: this is the one place the owning bone
         // is decided, so it is the one place the part can be decided with it.
         C.part = static_cast<std::uint8_t>(PartOfBone(C.bone));

@@ -399,24 +399,26 @@ Event OnInit()
     Else
         BlockActivation(true)
     EndIf
-    If engineMade
-        ; LOGGED, ONCE PER PIECE: this line is the probe's proof that an
-        ; engine-placed reference runs this script and reads its roll. Said
-        ; after the throw, so the write never holds the throw back.
-        Debug.Trace("[FleshCore] piece " + self + " was placed by the engine: section=" \
-                    + section + " kick=" + kick + " mark=" + rollMark \
-                    + " (roll " + roll + ", pitch " + pitch + ", thrown at once " + thrown + ")")
-    ElseIf inBand
-        Debug.Trace("[FleshCore] piece " + self + " has a roll in the engine's band but" \
-                    + " does not decode (roll " + roll + ", pitch " + pitch + ", code " + code + ")")
-    ElseIf roll != 0.0
-        ; A script-placed piece wears its target's angles, and an actor's roll
-        ; is zero. A non-zero roll outside the band is therefore either an
-        ; engine-placed piece whose angle was already changed by the time
-        ; this ran -- which is what the probe needs to know -- or a target
-        ; who was rolled, which is worth a line too.
-        Debug.Trace("[FleshCore] piece " + self + " born with roll " + roll \
-                    + " outside the engine's band (pitch " + GetAngleX() + ")")
+    If ProbeVerbose
+        If engineMade
+            ; LOGGED, ONCE PER PIECE: this line is the probe's proof that an
+            ; engine-placed reference runs this script and reads its roll. Said
+            ; after the throw, so the write never holds the throw back.
+            Debug.Trace("[FleshCore] piece " + self + " was placed by the engine: section=" \
+                        + section + " kick=" + kick + " mark=" + rollMark \
+                        + " (roll " + roll + ", pitch " + pitch + ", thrown at once " + thrown + ")")
+        ElseIf inBand
+            Debug.Trace("[FleshCore] piece " + self + " has a roll in the engine's band but" \
+                        + " does not decode (roll " + roll + ", pitch " + pitch + ", code " + code + ")")
+        ElseIf roll != 0.0
+            ; A script-placed piece wears its target's angles, and an actor's roll
+            ; is zero. A non-zero roll outside the band is therefore either an
+            ; engine-placed piece whose angle was already changed by the time
+            ; this ran -- which is what the probe needs to know -- or a target
+            ; who was rolled, which is worth a line too.
+            Debug.Trace("[FleshCore] piece " + self + " born with roll " + roll \
+                        + " outside the engine's band (pitch " + GetAngleX() + ")")
+        EndIf
     EndIf
     ; into the piece ring; joining over the cap evicts the oldest.
     JoinPieceRing()
@@ -690,12 +692,18 @@ Event OnActivate(ObjectReference akActionRef)
 EndEvent
 
 Function Consume()
-    {The undertaker, run early for a piece somebody consumed (FL_Api.ConsumeShard).}
+    {The undertaker, run early for a piece somebody consumed (FL_Api.ConsumeShard).
+     Schedule asynchronous deletion via OnUpdate() so Delete() never blocks
+     the caller's Papyrus stack.}
+    evicted = true
+    UnregisterForUpdate()
     LeavePieceRing()
-    Disable(true)
+    StorageUtil.UnsetStringValue(Self, "FC_prov")
     StorageUtil.UnsetIntValue(Self, "FC_mark")
-    Delete()
-    DeleteWhenAble()
+    If !IsDisabled() && !IsDeleted()
+        DisableNoWait()
+    EndIf
+    RegisterForSingleUpdate(0.05)
 EndFunction
 
 Event OnUpdate()
@@ -708,8 +716,10 @@ Event OnUpdate()
             Debug.Trace("[FleshCore] " + self + " lifetime up -- deleting (evicted=" + evicted + ", age " + age + ")")
             Dossier("at-deletion")
         EndIf
-        LeavePieceRing()
-        Disable(true)
+        If !evicted
+            LeavePieceRing()
+        EndIf
+        Disable(!evicted)
         StorageUtil.UnsetIntValue(Self, "FC_mark")
         Delete()
         DeleteWhenAble()
@@ -1072,7 +1082,7 @@ Function ClearPastCap(Int cap, Int maxClears) global
         If oldest
             FL_Chunk och = oldest as FL_Chunk
             If och
-                och.Evict()
+                och.Evict(0.05 + 0.05 * ((guard - 1) % 8))
             Else
                 ; No longer a FleshCore piece (script gone) but still a reference:
                 ; the plain undertaker, no fade.
@@ -1094,7 +1104,7 @@ Function LeavePieceRing()
     StorageUtil.FormListRemove(None, PieceRing(), self, true)
 EndFunction
 
-Function Evict()
+Function Evict(Float afDelay = 0.05)
     {A newer piece needs the room: the ring is over its cap. Not deleted from
      here -- that would be a latent Disable inside the newer piece's OnInit,
      which is inside PlaceAtMe on the game's thread -- but marked and woken:
@@ -1107,7 +1117,10 @@ Function Evict()
         Return
     EndIf
     evicted = true
-    RegisterForSingleUpdate(0.05)
+    If afDelay < 0.05
+        afDelay = 0.05
+    EndIf
+    RegisterForSingleUpdate(afDelay)
 EndFunction
 
 Function Nap(Float s)

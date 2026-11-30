@@ -203,7 +203,7 @@ RG	2
 #   position and rotation as set. The script's own loop costs about 0.2 s PER
 #   PIECE -- seconds for a Detonate -- which is the hitch felt
 #   when shards spawn. 1 = the engine places the first piece only; 0 = the script places all.
-E	2	6	0	14.0	6.0
+E	2	2	0	14.0	6.0
 # PART SPAN (col 7) -- the widest a severed SECTION may be, in JOINTS,
 # before it is split into pieces that are not. A bisection otherwise leaves
 # an entire side of them as ONE rigid object -- an arm and a leg joined
@@ -228,7 +228,7 @@ E	2	6	0	14.0	6.0
 #   merged into the nearest section of another part within COALESCE_GAP cells (col 15).
 #   Raise-only: a spell whose pieces are already bigger keeps them.
 #   COALESCE_GAP (col 15) -- how far apart, in cells, two sections may be and still merge.
-D	1	7	6	1	1	2	4	2	2	40	15	25	24	4	8
+D	1	7	6	1	1	2	4	2	2	40	15	25	24	4	5
 PK	1	52	300	2242	2243	0
 NL	0	0	1
 HK	1	100

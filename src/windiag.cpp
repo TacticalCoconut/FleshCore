@@ -1454,6 +1454,11 @@ void DescribeAddress(const void* p, char* out, std::size_t n)
     FormatAddr(reinterpret_cast<std::uintptr_t>(p), false, out, n);
 }
 
+long PresentCount()
+{
+    return InterlockedCompareExchange(&g_presentCalls, 0, 0);
+}
+
 std::uint32_t IatSlotRva(const void* image, std::size_t size, bool fileLayout, const char* dll, const char* func)
 {
     if (!image || !dll || !func) return 0;

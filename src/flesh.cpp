@@ -57,6 +57,7 @@ static inline void __builtin_ia32_pause() { _mm_pause(); }
 #include <vector>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <deque>
@@ -78,7 +79,10 @@ using u32 = std::uint32_t;
 // THIS PLUGIN IS NO LONGER SINGLE-THREADED, AND SAYING SO IN ONE PLACE IS
 // CHEAPER THAN DISCOVERING IT IN A CRASH DUMP. Several threads touch it, among them:
 //
-//   * the game's MAIN thread -- every wound, every write into engine memory
+//   * the game's MAIN thread and the threads SKSE runs FleshCore's tasks on --
+//     every wound, every write into engine memory. SKSE runs those tasks one at
+//     a time, but in testing the frame probe's runs moved between several
+//     threads, none of them the main thread, and the placer ran on one of them.
 //   * the game's LOADING thread -- where TESObjectLoadedEvent is delivered.
 //     In testing, object-loaded never arrived on the thread logged as the
 //     main thread, which is why the original
@@ -627,12 +631,57 @@ static bool g_runtimeCleaned = false;
 static void PrecreateMeshPool()
 {
     const double tFast0 = NowMs();
+    bool forceRefresh = false;
+    std::vector<char> stubHead;
+    std::size_t stubSize = 0;
+    {
+        FILE* fs = std::fopen("Data\\meshes\\FleshCore\\stub.nif", "rb");
+        if (fs) {
+            std::fseek(fs, 0, SEEK_END);
+            const long sn = std::ftell(fs);
+            std::fseek(fs, 0, SEEK_SET);
+            if (sn > 0) {
+                stubSize = std::size_t(sn);
+                const std::size_t hn = stubSize < 0x248u ? stubSize : 0x248u;
+                stubHead.resize(hn);
+                if (std::fread(stubHead.data(), 1, hn, fs) != hn) stubHead.clear();
+            }
+            std::fclose(fs);
+        }
+    }
     if (GetFileAttributesA("Data\\meshes\\FleshCore\\runtime\\r0000.nif") != INVALID_FILE_ATTRIBUTES &&
         GetFileAttributesA("Data\\meshes\\FleshCore\\runtime\\r2999.nif") != INVALID_FILE_ATTRIBUTES) {
-        g_runtimeCleaned = true;
-        Log("[MESHPOOL] all %d recycled mesh names (r0000..r2999) already exist on disk -- instant %.1f ms startup fast-path",
-            kMeshNames, NowMs() - tFast0);
-        return;
+        bool upToDate = true;
+        if (!stubHead.empty()) {
+            auto matchesStub = [&](const char* path) -> bool {
+                bool ok = false;
+                FILE* fr = std::fopen(path, "rb");
+                if (fr) {
+                    std::fseek(fr, 0, SEEK_END);
+                    const long rn = std::ftell(fr);
+                    std::fseek(fr, 0, SEEK_SET);
+                    if (rn > 0 && std::size_t(rn) == stubSize) {
+                        std::vector<char> rHead(stubHead.size());
+                        if (std::fread(rHead.data(), 1, rHead.size(), fr) == rHead.size() &&
+                            std::memcmp(rHead.data(), stubHead.data(), stubHead.size()) == 0) {
+                            ok = true;
+                        }
+                    }
+                    std::fclose(fr);
+                }
+                return ok;
+            };
+            upToDate = matchesStub("Data\\meshes\\FleshCore\\runtime\\r0000.nif")
+                    && matchesStub("Data\\meshes\\FleshCore\\runtime\\r2999.nif");
+        }
+        if (upToDate) {
+            g_runtimeCleaned = true;
+            Log("[MESHPOOL] all %d recycled mesh names (r0000..r2999) already exist on disk -- instant %.1f ms startup fast-path",
+                kMeshNames, NowMs() - tFast0);
+            return;
+        }
+        forceRefresh = true;
+        Log("[MESHPOOL] runtime NIF header/size differs from stub.nif -- refreshing %d recycled mesh name(s)", kMeshNames);
     }
     CreateDirectoryA("Data\\meshes\\FleshCore", nullptr);
     CreateDirectoryA("Data\\meshes\\FleshCore\\runtime", nullptr);
@@ -693,11 +742,13 @@ static void PrecreateMeshPool()
     }
     if (swept) Log("[MESHPOOL] swept %d stale/legacy runtime NIF file(s)", swept);
     for (int i = 0; i < kMeshNames; ++i) {
-        if (haveSize[std::size_t(i)] == seed.size()) { ++had; continue; }
+        if (!forceRefresh && haveSize[std::size_t(i)] == seed.size()) { ++had; continue; }
         char full[220];
         std::snprintf(full, sizeof(full), "Data\\meshes\\FleshCore\\runtime\\r%04d.nif", i);
-        const FileProbe P = ProbeFile(full);
-        if (P.opened && P.size == seed.size()) { ++had; continue; }
+        if (!forceRefresh) {
+            const FileProbe P = ProbeFile(full);
+            if (P.opened && P.size == seed.size()) { ++had; continue; }
+        }
         FILE* o = std::fopen(full, "wb");
         if (!o) { ++failed; continue; }
         std::fwrite(seed.data(), 1, seed.size(), o);
@@ -831,7 +882,8 @@ struct TaskObj  { const TaskVtbl* vtbl; };
 struct PlacePiece {
     int slot = 0;              // pool record (local index)
     std::string rel;           // the mesh the record was pointed at
-    std::string anchor;        // bone name, or empty
+    std::string anchor;        // bone it is placed at, or empty
+    std::string outward;       // bone it is pushed out past; empty = anchor
     bool section = false;
     u32 refID = 0;             // filled in once placed; 0 = the script places it
     int part = 0; u32 layers = 0; std::size_t cells = 0;   // provenance
@@ -841,6 +893,16 @@ struct PlacePiece {
     // and of their skin shapes (skinTex0, kept only beside a non-empty accTex0). Both empty
     // without FT col 2 = 2. Read by the colour pass only (TintAccessoryVerdict).
     std::vector<std::string> accTex0, skinTex0;
+    // Articulated multi-joint physics metadata (false on single-part shards)
+    bool articulated = false;
+    int  articBones = 0;
+    int  articJoints = 0;
+    chunknif::ArticPose articPose;
+    // Its collision corners as (z, horizontal distance) in its own frame, and
+    // their convex radius (chunknif BuildStat::hullZH): PlaceOne's floor rule.
+    // Empty = the rule leaves the piece where the arithmetic above puts it.
+    std::vector<float> hullZH;
+    float hullRadius = 0.0f;
 };
 struct PlaceJob {
     long seq = 0; int victim = 0; int kick = 0; int mark = 0;
@@ -951,8 +1013,10 @@ static thread_local bool g_inWarm = false; // set around the warm thread's build
 static void PlaceEnqueue(PlaceJob&& job);
 static void StreamPiece(long seq, long epoch, const PlacePiece& P);   // streamed placement, after PlaceEnqueue
 static void StreamDone(long seq, long epoch);
+static void DrawNewStep(double now);    // a new piece is drawn where its physics is, after PlacedForgetAll
+static void DrawNewNote(u32 fid, unsigned long long place, double now);   // caller holds g_csPlace
 static void ThrowWatchStep(double now);                               // the throw watch, after PlacedForgetAll
-static bool PlacedNote3D(u32 fid, bool on, double* msSincePlaced);   // was PlacedByUs
+static bool PlacedNote3D(u32 fid, bool on, double* msSincePlaced, bool* firstTime = nullptr);   // was PlacedByUs
 static int  LivePieceCount();                                          // the plugin's pieces with 3D right now
 static void PlacedForgetAll();                                         // with the registry, on a load
 static void TintOnGot(u32 fid, bool on);                               // piece colour read-back (S col 3), sink side
@@ -1615,7 +1679,8 @@ struct Config {
     // (set in their NIFs). 3 is the default; 0 leaves the engine's decals on.
     int   noDecals = 3;
     // FP: the frame probe -- 1 reports the longest frames around
-    // every wound and placement, 0 is off.
+    // every wound and placement, 0 is off. Its task also runs the throw watch
+    // and the new-piece draw fix (DrawNewStep), so 0 turns those off too.
     int   frameProbe = 1;
     // RA: the redraw worker -- 1 builds a wound's new index buffers
     // on a worker thread and installs them on the next frame; 0 builds them
@@ -1720,7 +1785,7 @@ struct Config {
     int   shardLifeS    = 45;
     int   sectionLifeS  = 300;
     // ---- THE ENGINE PLACES THE PIECES ----------------------------
-    // E <mode> <perFrame> <prime> <clearance> <lift> [stream]
+    // E <mode> <perFrame> <prime> <clearance> <lift> [stream] [floor]
     //
     // mode      0 the script places every piece, as it always has
     //           1 PROBE: the engine places the FIRST piece of every wound
@@ -1741,6 +1806,10 @@ struct Config {
     //           moment its file is written, so the first piece of a wound is
     //           placed before its last one is forged. 0: a wound's pieces are
     //           handed over together once all of them are written, as before.
+    // floor     column 8, optional: THE FLOOR RULE (PlaceOne). The most a piece
+    //           may be raised so that its lowest collision point starts at
+    //           least `lift` above the floor under them; 100 (the default, and
+    //           what an absent column means). 0 turns the rule off.
     // The engine addresses this uses are in facts.h with their provenance;
     // mode 0 never touches them.
     int   place         = 0;
@@ -1749,6 +1818,7 @@ struct Config {
     int   placeStream   = 1;     // E column 7, see above
     float spawnClearance = 14.0f;
     float spawnLift      = 6.0f;
+    float floorMax       = 100.0f;   // E column 8, see above
     // ---------------------------------------------------- TRUE DISMEMBERMENT
     // D <on> <minCells> <maxSections> <rings> <rigid>
     //
@@ -4001,6 +4071,10 @@ static const char* MaskNameCfg(u32 m)
     default:  return "a mix of layers";
     }
 }
+// THE NEW-PIECE DRAW WINDOW: how long a new piece's root keeps kAlwaysDraw after its 3D
+// first arrives (DrawNewStep, "DRAWN WHERE IT IS"). Defined here because the launch
+// summary below prints it.
+constexpr double kDrawNewMs = 10000.0;
 // PARTS BY NAME, because a raw bitmask is not something anybody can write or
 // read in a config file. The names are PartName()'s own spellings -- "head",
 // "upper torso", "left thigh" -- so the file and the log agree, and a typo is
@@ -4177,6 +4251,32 @@ static u32 PartsFromNames(const std::string& s, std::string* unknown)
         for (int q = 1; q < int(flesh::Part::Count); ++q)
             if (eqi(flesh::PartName(flesh::Part(q)), raw) || eqi(flesh::PartKey(flesh::Part(q)), raw)) { m |= 1u << q; hit = true; break; }
         if (!hit) {
+            if (eqi("larm", raw)) {
+                m |= (1u << int(flesh::Part::LUpperArm)) | (1u << int(flesh::Part::LForearm)) | (1u << int(flesh::Part::LHand));
+                hit = true;
+            } else if (eqi("rarm", raw)) {
+                m |= (1u << int(flesh::Part::RUpperArm)) | (1u << int(flesh::Part::RForearm)) | (1u << int(flesh::Part::RHand));
+                hit = true;
+            } else if (eqi("arm", raw) || eqi("arms", raw)) {
+                m |= (1u << int(flesh::Part::LUpperArm)) | (1u << int(flesh::Part::LForearm)) | (1u << int(flesh::Part::LHand))
+                   | (1u << int(flesh::Part::RUpperArm)) | (1u << int(flesh::Part::RForearm)) | (1u << int(flesh::Part::RHand));
+                hit = true;
+            } else if (eqi("lleg", raw)) {
+                m |= (1u << int(flesh::Part::LThigh)) | (1u << int(flesh::Part::LCalf)) | (1u << int(flesh::Part::LFoot));
+                hit = true;
+            } else if (eqi("rleg", raw)) {
+                m |= (1u << int(flesh::Part::RThigh)) | (1u << int(flesh::Part::RCalf)) | (1u << int(flesh::Part::RFoot));
+                hit = true;
+            } else if (eqi("leg", raw) || eqi("legs", raw)) {
+                m |= (1u << int(flesh::Part::LThigh)) | (1u << int(flesh::Part::LCalf)) | (1u << int(flesh::Part::LFoot))
+                   | (1u << int(flesh::Part::RThigh)) | (1u << int(flesh::Part::RCalf)) | (1u << int(flesh::Part::RFoot));
+                hit = true;
+            } else if (eqi("trunk", raw)) {
+                m |= (1u << int(flesh::Part::Chest)) | (1u << int(flesh::Part::Abdomen));
+                hit = true;
+            }
+        }
+        if (!hit) {
             if (unknown) { if (!unknown->empty()) *unknown += ','; *unknown += raw; }
             else Log("[CFG] unknown part name '%s' in a W row -- ignored", raw.c_str());
         }
@@ -4252,6 +4352,15 @@ static void LogFaceLookLine(const Config& c)
         c.ftNormals ? "ON" : "off", c.ftDedup ? "DROPPED" : "kept",
         c.ftProbe ? "ON (budgeted; most lines wait for each actor's first wound)" : "off");
 }
+
+// THE FLOOR RULE'S TWO GUARDS (E column 8; the rule is in PlaceOne). The rule
+// leaves a victim alone whose head is this far below their pelvis, or whose
+// pelvis is this far below their root: such a body, or one whose root has
+// jumped, is not standing on the floor their root names. Defined here because
+// the launch summary below prints them; FleshCore.cfg.txt's E comment states
+// both values too, so a change to either goes there as well.
+static const float kFloorHeadDown    = 30.0f;
+static const float kFloorPelvisBelow = 20.0f;
 
 static bool LoadConfig()
 {
@@ -4473,7 +4582,7 @@ static bool LoadConfig()
             if (t.size() >= 3) c.rereadMs = std::atoi(t[2].c_str());
             if (t.size() >= 4) c.roster   = std::atoi(t[3].c_str());
         }
-        // E <mode> [perFrame] [prime] [clearance] [lift] [stream] -- engine placement.
+        // E <mode> [perFrame] [prime] [clearance] [lift] [stream] [floor] -- engine placement.
         else if (t[0] == "E" && t.size() >= 2) {
             c.place = std::atoi(t[1].c_str());
             if (t.size() >= 3) c.placePerFrame = std::atoi(t[2].c_str());
@@ -4481,6 +4590,7 @@ static bool LoadConfig()
             if (t.size() >= 5) c.spawnClearance = float(std::atof(t[4].c_str()));
             if (t.size() >= 6) c.spawnLift      = float(std::atof(t[5].c_str()));
             if (t.size() >= 7) c.placeStream    = std::atoi(t[6].c_str());
+            if (t.size() >= 8) c.floorMax       = float(std::atof(t[7].c_str()));
         }
         // WD <defer> [maxMs] [perFrame] -- the deferred wound, see the struct.
         else if (t[0] == "WD" && t.size() >= 2) {
@@ -4726,6 +4836,7 @@ static bool LoadConfig()
     if (c.placeStream < 0 || c.placeStream > 1) c.placeStream = 1;
     if (!(c.spawnClearance >= 0.0f && c.spawnClearance <= 200.0f)) c.spawnClearance = 14.0f;
     if (!(c.spawnLift >= -100.0f && c.spawnLift <= 200.0f)) c.spawnLift = 6.0f;
+    if (!(c.floorMax >= 0.0f && c.floorMax <= 1000.0f)) c.floorMax = 100.0f;
     // THE WD AND LP ROWS. The two lifetimes are FL_Chunk's to enforce
     // and FL_Watch reads the row as written; what is clamped here is what this
     // side SAYS, so an out-of-range value is named rather than printed as fact.
@@ -4815,6 +4926,18 @@ static bool LoadConfig()
         c.place != 2 ? "not used -- the engine does not place every piece (E mode is not 2)"
                      : c.placeStream ? "ON -- each piece goes to the game's thread as soon as its file is written"
                                      : "off -- a wound's pieces are placed once all of them are written");
+    // The floor rule runs in PlaceOne, so on every piece the engine places:
+    // all of them in mode 2, the first of each wound in mode 1, none in mode 0.
+    if (c.place == 0)
+        Log("      floor rule not used (E column 8) -- the engine places no piece (E mode is 0)");
+    else if (c.floorMax > 0.0f)
+        Log("      floor rule ON (E column 8): an engine-placed piece is raised, by at most %.1f, until its"
+            " lowest collision point is %.1f above the lowest of their root, pelvis and head (not when"
+            " their head is more than %.0f below their pelvis, or their pelvis more than %.0f below"
+            " their root)", c.floorMax, c.spawnLift > 0.0f ? c.spawnLift : 0.0f,
+            kFloorHeadDown, kFloorPelvisBelow);
+    else
+        Log("      floor rule off (E column 8 is 0): pieces start where the bone, clearance and lift put them");
     // the WD and LP rows, so a log says on its own what
     // was in force when a blow landed on a cold body or the floor filled up.
     Log("      deferred wounds %s (WD %d %d %d): a blow on a cold or re-dressed body %s;"
@@ -4837,6 +4960,15 @@ static bool LoadConfig()
                         : "UNCAPPED (hundreds can pile up in a long fight)",
         (c.maxLivePieces && c.place != 2) ? " -- the trim COUNTS NOTHING until E 2: only engine-placed pieces are seen" : "",
         c.shardLifeS, c.sectionLifeS);
+    // The new-piece draw fix (DrawNewStep) runs in the frame probe's task, so FP 0 turns it off.
+    if (c.frameProbe)
+        Log("      new-piece draw fix: ON (FP 1) -- each engine-placed piece is exempt from view culling for"
+            " its first %.0f s after its 3D arrives, so its nodes follow its physics out of view; FP 0"
+            " turns it off%s", kDrawNewMs / 1000.0,
+            c.place == 0 ? " (E 0: no piece is engine-placed, so none is drawn this way)" : "");
+    else
+        Log("      new-piece draw fix: off (FP 0) -- with FP 1, each engine-placed piece is exempt from view"
+            " culling for its first %.0f s after its 3D arrives", kDrawNewMs / 1000.0);
     Log("      dismemberment: a section counts at %d cell(s), up to %d per blow,"
         " %d ring(s) of meat behind the cut, %d lump(s) a cell a layer on sections%s;"
         " severed pieces %s; pieces written %s",
@@ -5330,15 +5462,36 @@ static bool LooksLikeTexture(const char* s)
     for (std::size_t i = 0; i < n; ++i) if (s[i] == '\\' || s[i] == '/') return true;
     return false;
 }
+static const char* SafeProbeStr(const void* p, char (&buf)[260])
+{
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(p);
+    if (!p || u < 0x10000ull || u > 0x7FFFFFFFFFFFull || (u & 3u) != 0u) return nullptr;
+    HANDLE self = GetCurrentProcess();
+    std::size_t off = 0;
+    while (off < sizeof(buf) - 1) {
+        const std::uintptr_t cur = u + off;
+        const std::size_t pageLeft = 4096u - std::size_t(cur & 0xFFFu);
+        const std::size_t want = std::min<std::size_t>(sizeof(buf) - 1 - off, pageLeft);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(self, reinterpret_cast<LPCVOID>(cur), buf + off, want, &got) || got == 0)
+            return nullptr;
+        for (SIZE_T k = 0; k < got; ++k) {
+            if (buf[off + k] == '\0') return buf;
+        }
+        off += got;
+    }
+    return nullptr;
+}
 static int ProbeTextures(const void* ts, std::uintptr_t stride, std::uintptr_t inner,
                          std::vector<std::string>& out)
 {
     out.assign(fact::kTexSet_count, std::string());
     int hits = 0;
+    char tmp[260];
     for (int i = 0; i < fact::kTexSet_count; ++i) {
         const char* p = nullptr;
         if (!Peek(ts, fact::kTexSet_paths + std::uintptr_t(i) * stride + inner, &p) || !p) continue;
-        const char* v = SafeStr(p);
+        const char* v = SafeProbeStr(p, tmp);
         if (LooksLikeTexture(v)) { out[std::size_t(i)] = v; ++hits; }
     }
     return hits;
@@ -6836,21 +6989,19 @@ static u32 GuardedSink(const char* name, u32 (*body)(void*, const void*, void*),
 // for N ms" in the log, the game's thread wedged; if it leaves nothing at all,
 // the whole process did.
 static volatile long g_gameStamp = 0;
-// THE THREAD THE GAME RUNS THE PLUGIN'S TASKS ON, recorded by the first task.
+// THE THREAD THE FIRST TASK RAN ON, recorded by that task.
 //
-// This is the game's thread -- SKSE drains its task queue from the main
-// loop -- and it is NOT g_mainThread. g_mainThread is stamped in the
-// DataLoaded handler, and in testing that thread was not the one
-// the engine runs the plugin's tasks on.
-// Skyrim SE loads its
-// forms on a loading thread, DataLoaded and PostLoadGame are dispatched from
-// it (skse64 Hooks_Data.cpp, Hooks_SaveLoad.cpp), and every task runs on
-// the game's thread. FlushOutbox once gated on g_mainThread, so in play it
+// It is not g_mainThread, which is stamped in the DataLoaded handler: in
+// testing the two were different threads. Skyrim SE loads its
+// forms on a loading thread, and DataLoaded and PostLoadGame are dispatched
+// from it (skse64 Hooks_Data.cpp, Hooks_SaveLoad.cpp). In testing, later
+// tasks also ran on other threads (see the note at the top of this file).
+// FlushOutbox once gated on g_mainThread, so in play it
 // wrote exactly one event per session -- FL_Resync, from PostLoadGame, on the
 // loading thread -- and every FL_Wounded, FL_Done and FL_PartLost
 // sat in the outbox unwritten: command callers timed out on their
 // tickets waiting for the outbox to drain.
-// The gate is now this thread, which is the one the events are FOR.
+// The gate is now this thread.
 static volatile long g_taskThread = 0;
 static volatile LONGLONG g_lastTransitionTick = 0;
 static bool IsGameThreadStalledOrInTransition(ULONGLONG windowMs = 12000ULL)
@@ -6909,7 +7060,7 @@ static DWORD WINAPI HeadWatchThreadBody(LPVOID)
         if (!g_task || !g_task->AddTask) continue;
         InterlockedIncrement(&g_headWatch.tick);
         TaskObj* t = new TaskObj{ &g_headWatchVtbl };
-        g_task->AddTask(t);      // SKSE runs it on the game's own thread
+        g_task->AddTask(t);      // SKSE runs it with its other tasks, one at a time (top of this file)
     }
     return 0;
 }
@@ -6937,6 +7088,10 @@ static DWORD WINAPI HeadWatchThreadBody(LPVOID)
 // rate before the wound and the longest frames after it, with their offsets
 // from the wound's own clock so they line up with every other line the
 // wound wrote. Off by config (FP 0).
+//
+// Its task also posts the placer's next frame (g_placeNextFrame) and runs the
+// throw watch (ThrowWatchStep) and the new-piece draw fix (DrawNewStep). FP 0
+// turns those two off, and the placer is then posted at once (PlaceLater).
 struct FrameMark { long seq; double t0; double until; bool done; };
 static double        g_frameRing[4096];
 static volatile long g_frameHead = 0;          // next slot to write
@@ -7020,6 +7175,7 @@ static void FrameProbeRunBody(void*)
         for (int i = 0; i < nd; ++i) FrameProbeReport(due[i], now);
     }
     ThrowWatchStep(now);   // the [THROW] lines; nothing while no piece is waiting
+    DrawNewStep(now);      // kAlwaysDraw on new pieces; nothing while none is new
 }
 static void FrameProbeRun(void* self)
 {
@@ -7035,6 +7191,8 @@ static DWORD WINAPI FrameProbeThreadBody(LPVOID);
 static DWORD WINAPI FrameProbeThread(LPVOID p) { return GuardedThread("FrameProbeThread", FrameProbeThreadBody, p); }
 static DWORD WINAPI FrameProbeThreadBody(LPVOID)
 {
+    long lastPresent = windiag::PresentCount();
+    DWORD lastRunTick = GetTickCount();
     for (;;) {
         if (!g_cfg.frameProbe || !g_task || !g_task->AddTask) { Sleep(250); continue; }
         if (InterlockedCompareExchange(&g_frameInFlight, 1, 0) != 0) {
@@ -7045,7 +7203,25 @@ static DWORD WINAPI FrameProbeThreadBody(LPVOID)
             if (LONG(GetTickCount() - g_framePostedAt) > 5000) InterlockedExchange(&g_frameInFlight, 0);
             continue;
         }
-        g_framePostedAt = GetTickCount();
+        // Gate on a real rendered frame (PresentCount) so multiple SKSE task sweeps
+        // within one frame do not fire redundant FrameProbe runs; if Present is
+        // inactive (headless/startup) or paused > 50 ms (load/menu), fall back so
+        // g_placeNextFrame and ThrowWatchStep continue advancing safely.
+        const long curPresent = windiag::PresentCount();
+        if (curPresent > 0) {
+            if (curPresent == lastPresent && DWORD(GetTickCount() - lastRunTick) < 50u) {
+                InterlockedExchange(&g_frameInFlight, 0);
+                Sleep(1);
+                continue;
+            }
+        } else if (DWORD(GetTickCount() - lastRunTick) < 16u) {
+            InterlockedExchange(&g_frameInFlight, 0);
+            Sleep(4);
+            continue;
+        }
+        lastPresent = curPresent;
+        lastRunTick = GetTickCount();
+        g_framePostedAt = lastRunTick;
         g_task->AddTask(&g_frameProbeTask);
         WaitForSingleObject(g_frameRan, 1000);
     }
@@ -7413,7 +7589,7 @@ static bool CloneInstalled(const void* skinInst)
 // `why > 9` after the arrays grew would make every later reason return
 // before touching either array, so it could never print, and the reset
 // loop would skip it as well.
-static const int kPrivReasons = 15;
+static const int kPrivReasons = 17;
 static int  g_privFail[kPrivReasons]  = {0};
 static bool g_privSaid[kPrivReasons]  = {false};
 // The reason PrivFail last gave inside the current Privatise call (reset to 0
@@ -7877,6 +8053,7 @@ struct ShapeSrc {
     bool isSkin = false;
     bool underArmourSkin = false;           // hidden FleshSkinFill body skin beneath a slot-32 cuirass
     bool solid = false;                     // a filled volume, not a surface
+    bool isHeadFill = false;                // FleshMuscleHead* / FleshBoneHead* from FL_HeadFill
     bool hidRefused = false;                // fill hidden again because its redraw was refused (see HideRefusedFill)
     u32  lumpTris = 0;                     // triangles per lump as MeasureLump read it off the mesh (48 body fill, 108 FleshHeadFill*); 0 = not grouped
     int  layer = 0;                         // 0 outer skin, 1 fat, 2 muscle, 3 bone, 4 worn armour/clothing
@@ -7906,6 +8083,7 @@ struct ShapeSrc {
     bool hasMatTint = false;                // matTint read off its live material (FT col 2)
     float matTint[3] = { 1.0f, 1.0f, 1.0f };
     std::vector<std::string> liveTex;       // the face's texture list as read, when it passed FaceGenTexOK (FT col 1)
+    std::vector<std::vector<std::uint8_t>> partPart; // per-partition [b] -> flesh::Part (1..15, 0=Unknown)
 };
 struct Body {
     u32 formID = 0;
@@ -7986,6 +8164,7 @@ struct Body {
     // when they are dressed, and it is one cheap tree walk to read.
     int  nGeom = 0;
     bool solid = false;      // they are filled, not hollow
+    bool headSolid = false;  // head fill (FleshMuscleHead* / FleshBoneHead*) is present
     // HOW MUCH OF THEM IS FILLED, not merely whether anything is.
     //
     // `solid` is true the moment ANY shape is a field of lumps, and that was
@@ -8589,6 +8768,8 @@ struct ActorMirrorSnap {
     bool hasBody = false;
     bool headOff = false;
     bool beastNoSkull = false;
+    bool beast = false;
+    u32  race = 0;
     u32  woundedCells = 0;
     u32  partsLost = 0;
     u32  partsBorn = 0;
@@ -8599,6 +8780,9 @@ struct ActorMirrorSnap {
     u32  partLayersGone[std::size_t(flesh::Part::Count)] = {};
     std::string remainStr;
 };
+static u32 ActorRaceId(u32 fid);
+bool IsBeastActorHelper(u32 fid);
+static bool RaceGateRefuses(u32 fid);
 static CRITICAL_SECTION g_csMirror;
 static bool g_mirrorLockReady = false;
 static std::map<u32, ActorMirrorSnap> g_actorMirror;
@@ -8621,6 +8805,8 @@ static void SyncBodyMirror(const Body& B)
     s.hasBody = B.live;
     s.headOff = B.headOff;
     s.beastNoSkull = B.beastNoSkull;
+    s.race = ActorRaceId(B.formID);
+    s.beast = B.beastNoSkull || IsBeastActorHelper(B.formID);
     s.partsLost = B.partsLost;
     s.partsBorn = B.partsAtBirth;
     s.ownFillFrac = B.ownFillFrac;
@@ -8664,6 +8850,9 @@ static void SyncSavedMirror(u32 fid, const SavedWounds& w)
     ActorMirrorSnap s;
     s.hasBody = true;
     s.headOff = w.headOff;
+    s.race = ActorRaceId(fid);
+    s.beast = IsBeastActorHelper(fid);
+    s.beastNoSkull = s.beast;
     s.partsLost = w.partsLost;
     s.woundedCells = u32(w.cells.size());
     for (const auto& kv : w.cells) s.layersGone |= kv.second;
@@ -8717,6 +8906,8 @@ static Body& Claim(u32 formID)
                         if (ck.second.gone) sw.cells[ck.first] |= ck.second.gone;
                     SyncSavedMirror(oldest, sw);
                     g_restore[oldest] = std::move(sw);
+                } else {
+                    ClearBodyMirror(oldest);
                 }
                 g_bodies.erase(oit);
             }
@@ -10843,8 +11034,8 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
             // body's worth of fill does not fit in one shape and ships as
             // FleshMuscle, FleshMuscle2, ... Matching the whole name found the
             // first and silently ignored the rest.
-            else if (!std::strncmp(gname, "FleshMuscle", 11)) { S.layer = 2; S.solid = true; }
-            else if (!std::strncmp(gname, "FleshBone", 9))    { S.layer = 3; S.solid = true; }
+            else if (!std::strncmp(gname, "FleshMuscle", 11)) { S.layer = 2; S.solid = true; S.isHeadFill = !std::strncmp(gname, "FleshMuscleHead", 15); }
+            else if (!std::strncmp(gname, "FleshBone", 9))    { S.layer = 3; S.solid = true; S.isHeadFill = !std::strncmp(gname, "FleshBoneHead", 13); }
             // The lining is the muscle shell with its winding reversed -- the
             // drawn INSIDE of their body.
             // LAYER 3. DepthMask once topped out at
@@ -10904,6 +11095,7 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
         std::vector<flesh::TriRef> st;
         u32 maxVert = 0;
         float edgeMax = 0.0f;               // the longest edge of its real triangles (ShapeSrc::maxEdge)
+        S.partPart.assign(nP, {});
 
         for (u32 p = 0; p < nP; ++p) {
             const std::uint8_t* P = static_cast<const std::uint8_t*>(parr) + p * fact::kPartStride;
@@ -10936,10 +11128,15 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
 
             // the bone each palette slot names, once per partition
             std::vector<const char*> pname(nB, nullptr);
+            S.partPart[p].assign(nB, 0);
             for (u32 b = 0; b < nB; ++b) {
                 const void* bone = nullptr;
                 if (!Peek(bones, std::size_t(pal[b]) * sizeof(void*), &bone) || !bone) continue;
-                if (const char* bn = NodeName(bone)) { pname[b] = Intern(B, bn); B.boneNode[bn] = bone; }
+                if (const char* bn = NodeName(bone)) {
+                    pname[b] = Intern(B, bn);
+                    B.boneNode[bn] = bone;
+                    S.partPart[p][b] = std::uint8_t(flesh::PartOfBone(bn));
+                }
             }
 
             const bool identity = (vmap == nullptr);
@@ -10980,12 +11177,22 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
                 // needs: which bone a cell belongs to, for anchoring.
                 const std::uint16_t* wh = reinterpret_cast<const std::uint16_t*>(rec + so);
                 const std::uint8_t*  bi = rec + so + 8;
+                static constexpr float kPow2[32] = {
+                    1.0f / 32768.0f, 1.0f / 16384.0f, 1.0f / 8192.0f, 1.0f / 4096.0f,
+                    1.0f / 2048.0f,  1.0f / 1024.0f,  1.0f / 512.0f,  1.0f / 256.0f,
+                    1.0f / 128.0f,   1.0f / 64.0f,    1.0f / 32.0f,   1.0f / 16.0f,
+                    1.0f / 8.0f,     1.0f / 4.0f,     1.0f / 2.0f,    1.0f,
+                    2.0f,            4.0f,            8.0f,           16.0f,
+                    32.0f,           64.0f,           128.0f,         256.0f,
+                    512.0f,          1024.0f,         2048.0f,        4096.0f,
+                    8192.0f,         16384.0f,        32768.0f,       65536.0f
+                };
                 float bw = 0; const char* bn = nullptr;
                 for (int k = 0; k < 4; ++k) {
                     const std::uint16_t u = wh[k];
                     const int e = (u >> 10) & 0x1F, fr = u & 0x3FF;
                     float w = (e == 0) ? (fr / 1024.0f) * (1.0f / 16384.0f)
-                                       : (1.0f + fr / 1024.0f) * std::pow(2.0f, float(e - 15));
+                                       : (1.0f + fr / 1024.0f) * kPow2[e];
                     if (u & 0x8000) w = -w;
                     if (w <= 0.0005f) continue;
                     const std::uint8_t pb = bi[k];
@@ -12111,9 +12318,13 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
     }
     int nLayer = 0;
     B.solid = false;
+    B.headSolid = false;
     for (const ShapeSrc& S : B.shapes) {
         if (S.layer > 0 && S.layer < flesh::kLayerArmour) ++nLayer;
-        if (S.solid) B.solid = true;
+        if (S.solid) {
+            B.solid = true;
+            if (S.isHeadFill) B.headSolid = true;
+        }
     }
     // NAME EVERY SHAPE THEY ARE WEARING.
     //
@@ -12261,7 +12472,21 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
                 }
                 whole = flesh::Sections(B.lat, flesh::kAllLayers);
             }
-            B.partsAtBirth = whole.empty() ? 0u : flesh::PartsOver(whole[0], std::size_t(g_cfg.severMin));
+            if (whole.empty()) {
+                B.baseSections = 0;
+                B.partsAtBirth = 0;
+                B.partsLost = 0;
+                if (savedHeadOffCarry) B.headOff = true;
+                for (std::size_t q = 0; q < std::size_t(flesh::Part::Count); ++q) {
+                    B.wornPart[q] = false;
+                    B.bornPer[q] = 0;
+                }
+                B.headBaseSections = 0;
+                B.headBirth.clear();
+                Log("  WARNING: saved-wound culling left 0 surviving sections (partsLost 0x%X) -- dismemberment/sweep off for this build",
+                    unsigned(savedPartsLostCarry));
+            } else {
+            B.partsAtBirth = flesh::PartsOver(whole[0], std::size_t(g_cfg.severMin));
             B.partsLost    = savedPartsLostCarry;
             if (savedHeadOffCarry) B.headOff = true;
             const std::size_t floorCells = std::size_t(g_cfg.severMin);
@@ -12403,6 +12628,7 @@ static bool Voxelise(Body& B, const void* root, bool* notEligible = nullptr,
             else
                 Log("    NO SKIN COLOUR could be read from them -- their pieces keep the"
                     " ordinary lighting shader rather than a bleached skin one");
+            }
         } else {
             // LOG IT AND NAME THE PIECES. This one measurement is what
             // the whole feature rests on, and a body that does not come back
@@ -12714,6 +12940,65 @@ static std::vector<std::vector<flesh::CutQuad>> BloodQuads(Body& B)
     return out;
 }
 
+static bool GeomStillTheirs(const ShapeSrc& S);   // below
+
+// The root of the 3D they are drawn from now, or null if they have none.
+static const void* LiveRootOf(u32 fid)
+{
+    void* refr = LookupForm(fid, fact::kFormType_ACHR);
+    const void* loaded = nullptr; const void* root = nullptr;
+    if (!refr || !Peek(refr, fact::kREFR_loadedData, &loaded) || !loaded ||
+        !Peek(loaded, fact::kLoaded_data3D, &root)) return nullptr;
+    return root;
+}
+
+// IS THIS BODY STILL READ FROM THE 3D THEY ARE DRAWN FROM NOW?
+//
+// Every pointer in B.shapes belongs to the 3D in B.root. Once the engine has
+// unloaded or replaced that 3D, they can name memory it has already handed to
+// somebody else. Readable and Writable cannot tell: they only test the page.
+// (RestoreOneBody says the same at length, and makes this test itself.)
+static bool RootIsCurrent(const Body& B) { return B.root && LiveRootOf(B.formID) == B.root; }
+
+// A PRIVATE COPY, ONLY ON A SHAPE THAT IS STILL THEIRS.
+//
+// Installing a copy writes into the skin instance, so the instance is checked
+// first. The root is not enough: a change of clothes can free one shape while
+// the root stays. So the shape's geometry must still point at the instance,
+// and every partition must still hold the triangle count it was read with.
+// Every redraw pads its buffer back up to that count, so this is true of the
+// plugin's own copies too. Memory reused for a different mesh fails it: a
+// 20689-triangle shape's partition was once found holding 862. Memory reused
+// for another copy of the same mesh can still pass, so a heal and a partial
+// restore ask WhyNotCurrent first. Only a canvas may hold another count,
+// because PaintCanvas draws fewer triangles.
+static void* PrivatiseShape(const Body& B, const ShapeSrc& S, bool canvas, u32* outParts)
+{
+    g_privLastWhy = 0;
+    if (!GeomStillTheirs(S)) {
+        PrivFail(15, "geometry %p no longer uses skin instance %p -- the shape has been replaced, so"
+                     " nothing is written", S.geom, S.skinInst);
+        return nullptr;
+    }
+    const void* sp = nullptr; const void* parts = nullptr; u32 n = 0;
+    if (!canvas &&
+        Peek(S.skinInst, fact::kSkinI_skinPartition, &sp) && sp &&
+        Peek(sp, fact::kSkinP_numPartitions, &n) && n && n <= 64 &&
+        Peek(sp, fact::kSkinP_partitions, &parts) && parts) {
+        for (u32 p = 0; p < S.partTris.size(); ++p) {
+            if (!S.partTris[p]) continue;
+            std::uint16_t now = 0;
+            const bool read = p < n && Peek(parts, std::uintptr_t(p) * fact::kPartStride + fact::kPart_triangles, &now);
+            if (read && now == S.partTris[p]) continue;
+            PrivFail(16, "skin instance %p, partition %u of %u: %u triangle(s), but it was read with %u"
+                         " -- it is not their shape any more, so nothing is written",
+                     S.skinInst, p, n, unsigned(now), S.partTris[p]);
+            return nullptr;
+        }
+    }   // a partition that cannot be read is refused by name in Privatise
+    return Privatise(S.skinInst, outParts, B.formID, B.root);
+}
+
 static u32 PaintCanvas(Body& B, const Body::Canvas& CV, void* dev,
                        std::vector<flesh::CutQuad>& faces)
 {
@@ -12750,7 +13035,7 @@ static u32 PaintCanvas(Body& B, const Body::Canvas& CV, void* dev,
     if (nq == 0 && was == 0xFFFFFFFFu) return 0;    // nothing opened yet
 
     u32 nParts = 0;
-    void* mySP = Privatise(S.skinInst, &nParts, B.formID, B.root);
+    void* mySP = PrivatiseShape(B, S, true, &nParts);
     if (!mySP || !nParts) { Log("    blood: could not privatise"); return 0; }
     B.RememberPriv(S.skinInst);
     if (nParts != 1) { Log("    blood: %u partitions, expected one -- left alone", nParts); return 0; }
@@ -13370,6 +13655,7 @@ static void RedrawLandRunBody(void* self)
         Guard lk(&g_csBodies);
         auto it = g_bodies.find(J->fid);
         Body* Bp = (it != g_bodies.end() && it->second.live) ? &it->second : nullptr;
+        if (Bp && !RootIsCurrent(*Bp)) Bp = nullptr;   // their 3D is gone or was replaced
         if (Bp && Bp->buildGen == J->buildGen && Bp->root == J->root && J->epoch == g_loadEpoch &&
             Bp->shapes.size() == J->nShapes && Bp->redrawSerial != J->serial) {
             // A synchronous redraw wrote their partitions after this job was
@@ -13400,7 +13686,7 @@ static void RedrawLandRunBody(void* self)
                 if (!anyToWrite && !anyFailed && S.skinInst == RS.skinInst) ShowRefusedFill(S);
                 if (!anyToWrite || S.skinInst != RS.skinInst) continue;
                 u32 nParts = 0;
-                void* mySP = Privatise(S.skinInst, &nParts, B.formID, B.root);
+                void* mySP = PrivatiseShape(B, S, false, &nParts);
                 if (!mySP || !nParts) {
                     B.redrawDirty[RS.si] = 1; ++refused;
                     if (HideRefusedFill(S)) ++rehid;
@@ -13819,7 +14105,7 @@ static void Redraw(Body& B, void* dev, bool force = false)
         if (!parr || nP < S.partTris.size() || nP > 64) return false;
         if (!Readable(parr, std::size_t(nP) * fact::kPartStride)) return false;
         RedrawShape RS; RS.si = si; RS.layer = layerOf[si]; RS.skinInst = S.skinInst;
-        RS.capFan = (S.face || (S.isSkin && !B.solid)) && (g_cfg.targetFace >= 3 || !S.face);
+        RS.capFan = ((S.face && !B.headSolid) || (S.isSkin && !B.solid)) && (g_cfg.targetFace >= 3 || !S.face);
         RS.underArmourSkin = S.underArmourSkin;
         RS.isSkin = S.isSkin;
         RS.solid = S.solid;
@@ -13913,7 +14199,7 @@ static void Redraw(Body& B, void* dev, bool force = false)
         if (!loses && !(force && ours)) { B.redrawDirty[si] = 0; ShowRefusedFill(S); continue; }
 
         u32 nParts = 0;
-        void* mySP = Privatise(S.skinInst, &nParts, B.formID, B.root);
+        void* mySP = PrivatiseShape(B, S, false, &nParts);
         if (!mySP || !nParts) {
             const bool hid = HideRefusedFill(S);
             std::snprintf(sl, sizeof(sl), "    shape %u: could not privatise -- left whole%s", si,
@@ -13950,7 +14236,7 @@ static void Redraw(Body& B, void* dev, bool force = false)
             }
             void* nvb = nullptr;
             u32 newVertCount = 0;
-            const bool wantCap = (S.face || (S.isSkin && !B.solid)) && (g_cfg.targetFace >= 3 || !S.face);
+            const bool wantCap = ((S.face && !B.headSolid) || (S.isSkin && !B.solid)) && (g_cfg.targetFace >= 3 || !S.face);
             if (nk > 0 && nk < cap && wantCap) {
                 const std::uint16_t* orig = nullptr;
                 if (Peek(buf, fact::kRD_rawIndexData, &orig) && orig &&
@@ -14320,6 +14606,12 @@ struct ForgeJob {
     // beside it have something to be compared against. It is forged and
     // written exactly like any other piece; only its NAME is different.
     bool fresh = false;
+    // Articulated multi-joint shard (false on single-part shards)
+    bool articulated = false;
+    chunknif::ArticPose articPose;
+    std::string articAnchor;  // the bone articPose starts from, which is the piece's origin
+    int partToSlot[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+    std::uint8_t fallbackSlot = 0;
 };
 // A SOURCE SHAPE AS THE FORGE READS IT: the fields AssembleCells reads off a
 // ShapeSrc, copied by value at the hand-off so the forge never touches the
@@ -14354,6 +14646,8 @@ struct GeomRef {
     bool hasMatTint = false;
     float matTint[3] = { 1.0f, 1.0f, 1.0f };
     std::vector<std::string> liveTex;
+    std::vector<std::vector<std::uint8_t>> partPart;
+    std::vector<std::uint8_t> vertPart;
 };
 struct ForgeBatch {
     std::vector<ForgeJob> jobs;
@@ -14498,6 +14792,102 @@ struct AssembleScratch {
 // Returns false when the piece cannot be built.
 // Solidify (chunknif.cpp) reads a worn shell as layer 4 by number, and the
 // layer reaches it from here unchanged: the two must not drift apart.
+static inline float ArticHalfToFloat(std::uint16_t h)
+{
+    const std::uint32_t s = std::uint32_t(h & 0x8000u) << 16;
+    const std::uint32_t e = (h >> 10) & 0x1Fu;
+    const std::uint32_t m = h & 0x3FFu;
+    std::uint32_t out = 0;
+    if (e == 0) {
+        if (m != 0) {
+            std::uint32_t mant = m;
+            std::uint32_t exp = 127u - 14u;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+            mant &= 0x3FFu;
+            out = s | (exp << 23) | (mant << 13);
+        } else out = s;
+    } else if (e == 31u) {
+        out = s | 0x7F800000u | (m << 13);
+    } else {
+        out = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+static inline std::uint16_t ArticFloatToHalf(float f)
+{
+    std::uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const std::uint32_t s = (x >> 16) & 0x8000u;
+    const std::int32_t  e = std::int32_t((x >> 23) & 0xFFu) - 127 + 15;
+    const std::uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) return std::uint16_t(s);
+    if (e >= 31) return std::uint16_t(s | 0x7C00u);
+    return std::uint16_t(s | (std::uint32_t(e) << 10) | (m >> 13));
+}
+static void ArticRemapVertexSkin(std::uint8_t* skinBytes, const GeomRef& S,
+                                 std::uint16_t partIdx, std::uint16_t vertIdx, const ForgeJob& J)
+{
+    const std::size_t K = J.articPose.bones.size();
+    if (K < 2 || K > 64) return;
+    float slotW[64] = {};
+    if (S.face) {
+        const int headSl = J.partToSlot[int(flesh::Part::Head)];
+        const int sl = (headSl >= 0 && std::size_t(headSl) < K) ? headSl : int(J.fallbackSlot);
+        slotW[sl] = 1.0f;
+    } else if (!S.partPart.empty() && partIdx < S.partPart.size()) {
+        std::uint16_t wh[4] = {};
+        std::memcpy(wh, skinBytes, 8);
+        const std::uint8_t* bi = skinBytes + 8;
+        const auto& pal = S.partPart[partIdx];
+        for (int k = 0; k < 4; ++k) {
+            const float w = ArticHalfToFloat(wh[k]);
+            if (w <= 1e-6f) continue;
+            const std::uint8_t pb = bi[k];
+            if (pb >= pal.size()) continue;
+            const int p = int(pal[pb]);
+            const int sl = (p >= 0 && p < 16) ? J.partToSlot[p] : -1;
+            if (sl >= 0 && std::size_t(sl) < K) slotW[sl] += w;
+        }
+    } else if (vertIdx < S.vertPart.size()) {
+        const int p = int(S.vertPart[vertIdx]);
+        const int sl = (p >= 0 && p < 16) ? J.partToSlot[p] : -1;
+        if (sl >= 0 && std::size_t(sl) < K) slotW[sl] = 1.0f;
+    }
+
+    int topIdx[4] = { int(J.fallbackSlot), 0, 0, 0 };
+    float topW[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (std::size_t jb = 0; jb < K; ++jb) {
+        const float w = slotW[jb];
+        if (w <= 1e-6f) continue;
+        for (int s = 0; s < 4; ++s) {
+            if (w > topW[s]) {
+                for (int r = 3; r > s; --r) { topW[r] = topW[r - 1]; topIdx[r] = topIdx[r - 1]; }
+                topW[s] = w;
+                topIdx[s] = int(jb);
+                break;
+            }
+        }
+    }
+    const float wSum = topW[0] + topW[1] + topW[2] + topW[3];
+    if (wSum <= 1e-6f) {
+        topW[0] = 1.0f; topW[1] = 0.0f; topW[2] = 0.0f; topW[3] = 0.0f;
+        topIdx[0] = int(J.fallbackSlot < K ? J.fallbackSlot : 0);
+        topIdx[1] = topIdx[2] = topIdx[3] = 0;
+    } else {
+        for (int s = 0; s < 4; ++s) topW[s] /= wSum;
+    }
+    std::uint16_t whOut[4];
+    std::uint8_t  biOut[4];
+    for (int s = 0; s < 4; ++s) {
+        whOut[s] = (topW[s] > 1e-6f) ? ArticFloatToHalf(topW[s]) : 0u;
+        biOut[s] = (topW[s] > 1e-6f) ? std::uint8_t(topIdx[s]) : 0u;
+    }
+    std::memcpy(skinBytes, whOut, 8);
+    std::memcpy(skinBytes + 8, biOut, 4);
+}
+
 static_assert(flesh::kLayerArmour == 4, "chunknif.cpp Solidify reads worn shells as layer 4");
 static bool AssembleChunk(const std::vector<GeomRef>& geom, const ForgeJob& J,
                           AssembleScratch& X, chunknif::Chunk& C, const char** why)
@@ -14564,6 +14954,12 @@ static bool AssembleChunk(const std::vector<GeomRef>& geom, const ForgeJob& J,
                 st[t.v[q]] = mySerial;
                 lo[t.v[q]] = li;
                 sh.vdata.insert(sh.vdata.end(), rec, rec + S.vsize);
+                if (J.articulated) {
+                    const u32 dso = fact::SkinOffset(sh.desc);
+                    if (dso + 12u <= sh.vsize)
+                        ArticRemapVertexSkin(sh.vdata.data() + std::size_t(li) * sh.vsize + dso,
+                                             S, t.Idx(), t.v[q], J);
+                }
             } else li = lo[t.v[q]];
             sh.tris.push_back(li);
         }
@@ -14822,7 +15218,18 @@ static DWORD WINAPI ForgeThreadBody(LPVOID)
             // A shard is debris and a severed limb is not -- see SetDebris.
             chunknif::SetDebris(!J.section);
             C.rindWorn = J.rindWorn;
-            std::vector<std::uint8_t> nif = chunknif::Build(C, &mass);
+            int nArticBones = 0, nArticJoints = 0;
+            std::vector<std::uint8_t> nif = J.articulated
+                ? chunknif::BuildArticulated(C, J.articPose, &mass, &nArticBones, &nArticJoints)
+                : chunknif::Build(C, &mass);
+            const bool actuallyArtic = J.articulated && nArticBones >= 2 && nArticJoints >= 1;
+            // A single-body piece is centred on itself and placed at the bone that
+            // covers most of it. A jointed piece starts at its first bone, so it has
+            // to be placed there, or all of it lands a bone's length out of place.
+            // It is still pushed clear of them past the bone that covers most of it:
+            // its first bone can be on their centre line, which says nothing about
+            // which side it came off.
+            const std::string& anchor = (actuallyArtic && !J.articAnchor.empty()) ? J.articAnchor : J.anchor;
             // Read now, summed only once the piece is written: a piece that
             // was refused, or whose file could not be written, is in no count.
             const chunknif::BuildStat bs = chunknif::LastBuild();
@@ -14892,7 +15299,7 @@ static DWORD WINAPI ForgeThreadBody(LPVOID)
                 " pool %d, anchor %s -> %s",
                 made, unsigned(J.cells), unsigned(C.shapes.size()), nv, nt, mass,
                 unsigned(nif.size() / 1024), J.slot,
-                J.anchor.empty() ? "<none>" : J.anchor.c_str(), J.rel.c_str());
+                anchor.empty() ? "<none>" : anchor.c_str(), J.rel.c_str());
             // The shape count, V and T above are what was handed to Build. With
             // the FT row on, this piece's own face-look counts follow ON A LINE
             // OF THEIR OWN, named by the piece's file, so a reader can take a
@@ -14914,7 +15321,7 @@ static DWORD WINAPI ForgeThreadBody(LPVOID)
             line += f2;
             // NEVER AN EMPTY FIELD. Papyrus's Split is not promised to keep an
             // empty token, and one dropped token shifts every field after it.
-            line += J.anchor.empty() ? "-" : J.anchor;
+            line += anchor.empty() ? "-" : anchor;
             {   // provenance, one entry per pair in the same order
                 char pv[64];
                 std::snprintf(pv, sizeof(pv), "%s%d:%u:%u:%d", prov.empty() ? "" : ";", J.part, unsigned(J.layers), unsigned(J.cells), J.section ? 1 : 0);
@@ -14922,13 +15329,24 @@ static DWORD WINAPI ForgeThreadBody(LPVOID)
             }
             {
                 PlacePiece P;
-                P.slot = J.slot; P.rel = J.rel; P.anchor = J.anchor; P.section = J.section;
+                P.slot = J.slot; P.rel = J.rel; P.anchor = anchor; P.section = J.section;
+                if (anchor != J.anchor) P.outward = J.anchor;
                 P.part = J.part; P.layers = J.layers; P.cells = J.cells;
                 P.skinBlocks = bs.skinBlock;
+                P.hullZH = bs.hullZH; P.hullRadius = bs.hullRadius;   // PlaceOne's floor rule
+                if (actuallyArtic) {
+                    P.articulated = true;
+                    P.articBones  = nArticBones;
+                    P.articJoints = nArticJoints;
+                    P.articPose   = J.articPose;
+                }
                 PieceTexKeys(C, P.accTex0, P.skinTex0);   // the colour pass's accessory test
                 if (stream) StreamPiece(B.seq, B.epoch, P);   // the placer may take it this very frame
                 written.push_back(std::move(P));
             }
+            if (actuallyArtic)
+                Log("    [ARTIC] forged %s: %d bones, %d joints (slot %d)",
+                    J.rel.c_str(), nArticBones, nArticJoints, J.slot);
             ++made;
             if (bs.rigid) ++nRigid;
             nSkinShapes += bs.skinShapes;
@@ -15517,7 +15935,6 @@ static void EvictModelIfUnused(const char* rel)
         using Drain_t = void (*)(void*);
         Drain_t drain = reinterpret_cast<Drain_t>(g_base + fact::kBSModelDBDrainQueue);
         drain(dbBase);
-        drain(dbBase);
     }
 }
 
@@ -15545,6 +15962,7 @@ static int ClaimPool(long seq, std::string& relOut, bool fresh, bool section)
         std::snprintf(rel, sizeof(rel), "FleshCore\\runtime\\c%lu_%d.nif",
                       (unsigned long)seq, int(poolSlot));
     } else {
+        bool drained = false;
         for (int tries = 0; tries < 32; ++tries) {
             if (section) {
                 const int sectLimit = (g_cfg.sectCap > 0 && g_cfg.sectCap < kSectionNames)
@@ -15580,8 +15998,13 @@ static int ClaimPool(long seq, std::string& relOut, bool fresh, bool section)
                 }
                 std::snprintf(rel, sizeof(rel), "FleshCore\\runtime\\r%04d.nif", g_meshCursor++);
             }
-            EvictModelIfUnused(rel);
-            if (!IsModelBusyInCache(rel)) break;
+            bool busy = IsModelBusyInCache(rel);
+            if (busy && !drained) {
+                EvictModelIfUnused(rel);
+                drained = true;
+                busy = IsModelBusyInCache(rel);
+            }
+            if (!busy) break;
         }
     }
     void* acti = LookupForm(g_prefix + g_cfg.poolLocals[poolSlot], fact::kFormType_ACTI);
@@ -16147,6 +16570,166 @@ static void StripActorProtectionForLethalSever(const void* actorRef, u32 fid)
                 }
             }
         }
+    }
+}
+
+struct Xp32PartBind {
+    const char* name;
+    int parentPart;
+    float R[9];
+    float T[3];
+};
+static const Xp32PartBind kXp32Bind[16] = {
+    { "", 0, {1,0,0,0,1,0,0,0,1}, {0,0,0} }, // 0 Unknown
+    { "NPC Head [Head]",      2, {0.999943f,0.010604f,-0.001170f,-0.010603f,0.999943f,0.000952f,0.001180f,-0.000939f,0.999999f}, {-0.000256f,-1.547517f,120.343592f} }, // 1 Head
+    { "NPC Spine2 [Spn2]",    3, {1.000000f,0.000003f,-0.000000f,-0.000003f,0.991033f,0.133614f,0.000001f,-0.133614f,0.991033f}, {0.000004f,-5.931820f,91.248843f} },   // 2 Chest
+    { "NPC Pelvis [Pelv]",    0, {1.000000f,-0.000000f,-0.000000f,0.000000f,1.000000f,0.000000f,-0.000000f,0.000000f,1.000000f}, {-0.000003f,-0.000010f,68.911301f} }, // 3 Abdomen
+    { "NPC L UpperArm [LUar]",2, {-0.907319f,-0.077140f,-0.413307f,-0.087384f,0.996157f,0.005906f,0.411263f,0.041475f,-0.910573f}, {-12.968934f,-5.228956f,106.523124f} }, // 4
+    { "NPC L Forearm [LLar]", 4, {-0.907319f,0.105845f,-0.406903f,-0.087384f,0.899187f,0.428750f,0.411263f,0.424569f,-0.806600f}, {-22.406379f,-5.094101f,85.731116f} },  // 5
+    { "NPC L Hand [LHnd]",    5, {-0.174747f,-0.935430f,-0.307302f,-0.894641f,0.020506f,0.446315f,-0.411195f,0.352917f,-0.840457f}, {-28.935799f,1.785906f,72.787862f} },  // 6
+    { "NPC R UpperArm [RUar]",2, {-0.907319f,0.077140f,0.413305f,0.087383f,0.996157f,0.005907f,-0.411261f,0.041475f,-0.910573f}, {12.969012f,-5.228895f,106.523117f} },    // 7
+    { "NPC R Forearm [RLar]", 7, {-0.907319f,-0.105845f,0.406901f,0.087525f,0.899040f,0.429029f,-0.411231f,0.424880f,-0.806453f}, {22.406429f,-5.094024f,85.731092f} },    // 8
+    { "NPC R Hand [RHnd]",    8, {-0.174747f,0.935430f,0.307301f,0.894499f,0.020384f,0.446605f,0.411504f,0.352923f,-0.840303f}, {28.935834f,1.790464f,72.790210f} },      // 9
+    { "NPC L Thigh [LThg]",   3, {-0.994272f,-0.041379f,-0.098544f,-0.037906f,0.998601f,-0.036859f,0.099931f,-0.032912f,-0.994450f}, {-6.615073f,0.000394f,68.911301f} }, // 10
+    { "NPC L Calf [LClf]",   10, {-0.994848f,-0.038685f,-0.093708f,-0.022690f,0.985848f,-0.166099f,0.098808f,-0.163117f,-0.981647f}, {-10.122771f,-1.311605f,33.513603f} },// 11
+    { "NPC L Foot [Lft ]",   11, {-0.963035f,-0.150264f,-0.223570f,-0.269368f,0.543253f,0.795183f,0.001968f,0.826012f,-0.563649f}, {-12.741891f,-5.954010f,6.076832f} },   // 12
+    { "NPC R Thigh [RThg]",   3, {-0.994275f,0.041379f,0.098511f,0.037908f,0.998602f,-0.036848f,-0.099898f,-0.032903f,-0.994454f}, {6.615068f,0.000394f,68.911301f} },    // 13
+    { "NPC R Calf [RClf]",   13, {-0.994854f,0.038655f,0.093657f,0.022671f,0.985852f,-0.166080f,-0.098752f,-0.163102f,-0.981655f}, {10.121609f,-1.311219f,33.513468f} }, // 14
+    { "NPC R Foot [Rft ]",   14, {-0.963035f,0.150264f,0.223570f,0.269368f,0.543254f,0.795183f,-0.001968f,0.826012f,-0.563649f}, {12.739302f,-5.953111f,6.076473f} },    // 15
+};
+static bool Orthonormalize3(float R[9])
+{
+    for (int i = 0; i < 9; ++i) if (!std::isfinite(R[i])) return false;
+    auto norm = [](float* v) -> bool {
+        const float l2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+        if (!(l2 > 1e-8f)) return false;
+        const float inv = 1.0f / std::sqrt(l2);
+        v[0] *= inv; v[1] *= inv; v[2] *= inv;
+        return true;
+    };
+    float c0[3] = { R[0], R[3], R[6] };
+    float c1[3] = { R[1], R[4], R[7] };
+    if (!norm(c0)) return false;
+    const float d01 = c0[0]*c1[0] + c0[1]*c1[1] + c0[2]*c1[2];
+    c1[0] -= c0[0]*d01; c1[1] -= c0[1]*d01; c1[2] -= c0[2]*d01;
+    if (!norm(c1)) return false;
+    float c2[3] = { c0[1]*c1[2] - c0[2]*c1[1], c0[2]*c1[0] - c0[0]*c1[2], c0[0]*c1[1] - c0[1]*c1[0] };
+    if (!norm(c2)) return false;
+    R[0]=c0[0]; R[1]=c1[0]; R[2]=c2[0];
+    R[3]=c0[1]; R[4]=c1[1]; R[5]=c2[1];
+    R[6]=c0[2]; R[7]=c1[2]; R[8]=c2[2];
+    return true;
+}
+static void BuildArticPoseForSection(const Body& B, const flesh::Section& sec, ForgeJob& J)
+{
+    const u32 namedMask = sec.parts & ~1u;
+    if (__builtin_popcount(namedMask) < 2) return;
+
+    float spawnR[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    bool haveSpawnR = false;
+    if (B.root && Readable(B.root, fact::kAV_worldTranslate + 12)) {
+        float rr[9] = {};
+        if (Peek(B.root, fact::kAV_worldRotate, &rr) && Orthonormalize3(rr) && std::fabs(rr[8]) > 0.98f) {
+            std::memcpy(spawnR, rr, sizeof(spawnR));
+            haveSpawnR = true;
+        }
+    }
+    if (!haveSpawnR) {
+        if (void* vr = LookupForm(B.formID, fact::kFormType_ACHR)) {
+            float va[3] = {0, 0, 0};
+            if (Peek(vr, fact::kREFR_angle, &va) && std::isfinite(va[2])) {
+                const float c = std::cos(va[2]), s = std::sin(va[2]);
+                spawnR[0] =  c; spawnR[1] = s; spawnR[2] = 0.0f;
+                spawnR[3] = -s; spawnR[4] = c; spawnR[5] = 0.0f;
+                spawnR[6] = 0.0f; spawnR[7] = 0.0f; spawnR[8] = 1.0f;
+            }
+        }
+    }
+    std::memcpy(J.articPose.spawnR, spawnR, sizeof(spawnR));
+
+    static const int kTopoOrder[15] = { 3, 2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    for (int idx = 0; idx < 15; ++idx) {
+        const int p = kTopoOrder[idx];
+        if ((namedMask & (1u << unsigned(p))) == 0) continue;
+        chunknif::ArticBone ab;
+        ab.name = kXp32Bind[p].name;
+        ab.part = p;
+        std::memcpy(ab.bindR, kXp32Bind[p].R, sizeof(ab.bindR));
+        std::memcpy(ab.bindT, kXp32Bind[p].T, sizeof(ab.bindT));
+
+        int parSlot = -1;
+        if (!J.articPose.bones.empty()) {
+            int anc = kXp32Bind[p].parentPart;
+            while (anc > 0 && J.partToSlot[anc] < 0) anc = kXp32Bind[anc].parentPart;
+            parSlot = (anc > 0 && J.partToSlot[anc] >= 0) ? J.partToSlot[anc] : 0;
+        }
+        ab.parent = parSlot;
+
+        const void* node = nullptr;
+        const char* nodeName = nullptr;
+        auto it = B.boneNode.find(ab.name);
+        if (it != B.boneNode.end()) { node = it->second; nodeName = it->first.c_str(); }
+        else {
+            for (const auto& kv : B.boneNode) {
+                if (flesh::PartOfBone(kv.first.c_str()) == flesh::Part(p)) {
+                    node = kv.second; nodeName = kv.first.c_str(); break;
+                }
+            }
+        }
+        bool gotLive = false;
+        if (node && Readable(node, fact::kAV_worldTranslate + 12)) {
+            float lr[9] = {}, lt[3] = {};
+            if (Peek(node, fact::kAV_worldRotate, &lr) &&
+                Peek(node, fact::kAV_worldTranslate, &lt) &&
+                Orthonormalize3(lr) &&
+                std::isfinite(lt[0]) && std::isfinite(lt[1]) && std::isfinite(lt[2])) {
+                std::memcpy(ab.liveR, lr, sizeof(ab.liveR));
+                std::memcpy(ab.liveT, lt, sizeof(ab.liveT));
+                gotLive = true;
+                if (J.articPose.bones.empty()) J.articAnchor = CleanAnchor(nodeName);
+            }
+        }
+        if (!gotLive) {
+            if (parSlot >= 0) {
+                const chunknif::ArticBone& pb = J.articPose.bones[std::size_t(parSlot)];
+                float relR[9];
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        relR[r*3+c] = pb.bindR[0*3+r]*ab.bindR[0*3+c] + pb.bindR[1*3+r]*ab.bindR[1*3+c] + pb.bindR[2*3+r]*ab.bindR[2*3+c];
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        ab.liveR[r*3+c] = pb.liveR[r*3+0]*relR[0*3+c] + pb.liveR[r*3+1]*relR[1*3+c] + pb.liveR[r*3+2]*relR[2*3+c];
+                const float db[3] = { ab.bindT[0]-pb.bindT[0], ab.bindT[1]-pb.bindT[1], ab.bindT[2]-pb.bindT[2] };
+                float lb[3];
+                for (int r = 0; r < 3; ++r)
+                    lb[r] = pb.bindR[0*3+r]*db[0] + pb.bindR[1*3+r]*db[1] + pb.bindR[2*3+r]*db[2];
+                for (int r = 0; r < 3; ++r)
+                    ab.liveT[r] = pb.liveT[r] + pb.liveR[r*3+0]*lb[0] + pb.liveR[r*3+1]*lb[1] + pb.liveR[r*3+2]*lb[2];
+            } else {
+                std::memcpy(ab.liveR, spawnR, sizeof(ab.liveR));
+                std::memcpy(ab.liveT, ab.bindT, sizeof(ab.liveT));
+                if (void* vr = LookupForm(B.formID, fact::kFormType_ACHR)) {
+                    float vp[3] = {0,0,0};
+                    if (Peek(vr, fact::kREFR_pos, &vp) && std::isfinite(vp[0])) {
+                        for (int r = 0; r < 3; ++r)
+                            ab.liveT[r] = vp[r] + spawnR[r*3+0]*ab.bindT[0] + spawnR[r*3+1]*ab.bindT[1] + spawnR[r*3+2]*ab.bindT[2];
+                    }
+                }
+            }
+        }
+        ab.pivotW[0] = ab.liveT[0]; ab.pivotW[1] = ab.liveT[1]; ab.pivotW[2] = ab.liveT[2];
+        ab.hasPivotW = true;
+        J.partToSlot[p] = int(J.articPose.bones.size());
+        J.articPose.bones.push_back(std::move(ab));
+    }
+    if (J.articPose.bones.size() >= 2) {
+        const int dom = int(sec.dominant);
+        const int dsl = (dom >= 0 && dom < 16) ? J.partToSlot[dom] : -1;
+        J.fallbackSlot = std::uint8_t(dsl >= 0 ? dsl : 0);
+        J.articulated = true;
+    } else {
+        J.articPose.bones.clear();
+        for (int& v : J.partToSlot) v = -1;
     }
 }
 
@@ -18259,6 +18842,7 @@ static int Separate(Body& B, const float pIn[3], const Wound& W)
                 // this piece as well as its skin.
                 J.rindWorn = cutOnly;
                 J.part = int(pieces[i].dominant); J.layers = flesh::kAllLayers;
+                BuildArticPoseForSection(B, pieces[i], J);
                 batch.jobs.push_back(std::move(J));
                 for (const flesh::Key& k : pieces[i].cells) lost.push_back(k);
                 ++severed;
@@ -18296,10 +18880,13 @@ static int Separate(Body& B, const float pIn[3], const Wound& W)
         // THE SHAPES THE RECIPES NAME, by value (see GeomRef). Every field the
         // copy needs and nothing that belongs to the Body.
         if (!batch.jobs.empty()) {
+            bool anyArtic = false;
             std::vector<std::uint8_t> used(B.shapes.size(), 0);
-            for (const ForgeJob& J : batch.jobs)
+            for (const ForgeJob& J : batch.jobs) {
+                if (J.articulated) anyArtic = true;
                 for (const flesh::TriRef& t : J.tris)
                     if (t.shape < used.size()) used[t.shape] = 1;
+            }
             batch.geom.resize(B.shapes.size());
             u32 ownedShapes = 0, ownedShort = 0;
             std::size_t ownedBytes = 0;
@@ -18316,6 +18903,18 @@ static int Separate(Body& B, const float pIn[3], const Wound& W)
                 G.used = used[i] != 0;
                 G.rawLive = S.rawLive; G.rawPart = S.rawPart;
                 G.maxEdge = S.rawLive ? S.maxEdge : 0.0f;
+                if (G.used) {
+                    G.partPart = S.partPart;
+                    if (anyArtic && (S.partPart.empty() || !S.rawLive)) {
+                        if (S.face) {
+                            G.vertPart.assign(G.nVerts, std::uint8_t(flesh::Part::Head));
+                        } else if (i < B.vertBone.size()) {
+                            G.vertPart.resize(B.vertBone[i].size(), 0);
+                            for (std::size_t vi = 0; vi < B.vertBone[i].size(); ++vi)
+                                G.vertPart[vi] = std::uint8_t(flesh::PartOfBone(B.vertBone[i][vi]));
+                        }
+                    }
+                }
                 // THE FORGE OWNS WHAT IT READS OUT OF A PRIVATE BUFFER. A
                 // shape a recipe names whose records lie inside one of
                 // Body::privRecs' buffers is copied here, whole, because the
@@ -19019,12 +19618,23 @@ struct PendingWound {
     double queuedMs = 0;
     long   seq = 0;                // for the log
     bool   nextFrame = false;      // WD 0: no rebuild queued, just the next frame
+    long   cmdTicket = 0;          // FL_Api command ticket if deferred from RunCommand
+    std::string cmdVerb;
 };
 static std::deque<PendingWound> g_pendingWounds;     // guarded by g_csBodies, like g_bodies
 static long g_pendingSeq = 0;
 static bool g_inReplay = false;                       // game thread only: a replayed wound never defers again
+static long g_deferCmdTicket = 0;
+static const char* g_deferCmdVerb = nullptr;
+static bool g_deferWasParked = false;
 static const std::size_t kMaxPendingTotal = 24;
 static const int         kMaxPendingPerActor = 3;
+static void Done(u32 target, long ticket, const char* verb, const std::string& caller, int result, const std::string& detail);
+static void EmitPendingDropped(const PendingWound& P, int rc, const char* why)
+{
+    if (P.cmdTicket != 0)
+        Done(P.fid, P.cmdTicket, P.cmdVerb.empty() ? "wound" : P.cmdVerb.c_str(), P.W.caller, rc, why);
+}
 static bool QueueHitRebuild(Body& B, u32 fid, const void* root, const char* why);   // defined with the re-read watch
 static void PendingReplayPost(u32 fid);                                             // defined with the re-read watch
 
@@ -19044,6 +19654,8 @@ static long ParkWound(u32 fid, const char* seedBone, const Aim* aim, const Wound
     if (aim) { P.aim = *aim; P.haveAim = true; }
     if (seedBone) P.seedBone = seedBone;
     P.epoch = g_loadEpoch; P.queuedMs = NowMs(); P.seq = ++g_pendingSeq; P.nextFrame = nextFrame;
+    P.cmdTicket = g_deferCmdTicket;
+    if (g_deferCmdVerb) P.cmdVerb = g_deferCmdVerb;
     const long seq = P.seq;
     g_pendingWounds.push_back(std::move(P));
     return seq;
@@ -19092,12 +19704,18 @@ static bool DeferWound(Body& B, u32 fid, const void* root, const char* seedBone,
                 " -- it un-cuts nothing on them and keeps them warm (logged once a session)", fid);
         }
     }
-    if (seq > 0)
+    if (seq > 0) {
+        g_deferWasParked = true;
         Log("  [DEFER] 0x%08X: %s -- rebuilt off the game's thread; wound parked as #%ld, cut when the"
             " rebuild lands (%u waiting in all)", fid, why, seq, unsigned(g_pendingWounds.size()));
-    else
+    } else {
+        if (g_deferCmdTicket != 0) {
+            g_deferWasParked = true;
+            Done(fid, g_deferCmdTicket, g_deferCmdVerb ? g_deferCmdVerb : "wound", W.caller, 2, "defer queue full");
+        }
         Log("  [DEFER] 0x%08X: %s -- rebuilt off the game's thread; this wound dropped, the frame kept"
             " (%u waiting in all)", fid, why, unsigned(g_pendingWounds.size()));
+    }
     return true;
 }
 
@@ -19209,6 +19827,7 @@ static int WoundActor(const void* refr, const char* seedBone, Aim* aim, const Wo
                     B.ledger.clear();
                     for (auto& ck : B.lat.cells) ck.second.gone = 0;
                     B.partsLost = 0; B.restored = 0; B.headOff = false; B.lastCut = 0;
+                    B.gen = NextGen();
                     B.asked = false;   // a revive's dressing starts over, see the tick
                     B.askAgain = 0;
                     Log("  0x%08X: their 3D changed after a Restore handed them to the watcher"
@@ -19232,7 +19851,8 @@ static int WoundActor(const void* refr, const char* seedBone, Aim* aim, const Wo
         const char* why = !B.live ? "they are cold -- no lattice"
                         : (B.root != root ? "their 3D root changed"
                            : rawStale ? "their vertex data was replaced" : "their geometry changed");
-        const bool deferable = (W.origin == 2 || W.origin == 5) || (g_cfg.woundDefer == 2 && W.origin == 1);
+        const bool deferable = (W.origin == 2 || W.origin == 5)
+                               || (g_cfg.woundDefer >= 1 && (W.origin == 1 || (W.origin == 3 && g_deferCmdTicket != 0)));
         if (!g_inReplay && g_cfg.woundDefer && deferable &&
             DeferWound(B, formID, root, seedBone, aim, W, why))
             return 0;
@@ -19254,7 +19874,7 @@ static int WoundActor(const void* refr, const char* seedBone, Aim* aim, const Wo
             static long s_voxFrame = -1; static int s_voxThisFrame = 0;
             const long f = g_frameHead;
             if (f != s_voxFrame) { s_voxFrame = f; s_voxThisFrame = 0; }
-            const bool frameGated = (W.origin == 1 || W.origin == 2 || W.origin == 5);
+            const bool frameGated = (g_deferCmdTicket == 0) && (W.origin == 1 || W.origin == 2 || W.origin == 5);
             if (frameGated && s_voxThisFrame >= g_cfg.voxPerFrame) {
                 Log("  [DEFER] 0x%08X: %s, and this frame has already built %d lattice(s) (WD perFrame %d)"
                     " -- theirs waits a frame", formID, why, s_voxThisFrame, g_cfg.voxPerFrame);
@@ -19295,7 +19915,9 @@ static int WoundActor(const void* refr, const char* seedBone, Aim* aim, const Wo
                     " of ours -- asked for the interior rather than writing them off",
                     formID);
             }
+            ClearBodyMirror(formID);
             g_bodies.erase(formID);
+            g_activeBodyCountAtomic = g_bodies.size();
             return 0;
         }
         if (B.restored) {
@@ -19641,13 +20263,18 @@ static void ReplayPendingWounds(u32 fid, const char* why)
     const bool refused = refr && Refused(fid);
     double lastCutParkedMs = -1.0;   // park time of the last wound this pass cut on them
     for (PendingWound& P : mine) {
-        if (P.epoch != g_loadEpoch) continue;                  // from before a load: gone with it
+        if (P.epoch != g_loadEpoch) {
+            EmitPendingDropped(P, 2, "load changed");
+            continue;                  // from before a load: gone with it
+        }
         if (!refr) {
             Log("  [DEFER] wound #%ld for 0x%08X dropped: they are not a loaded actor any more", P.seq, fid);
+            EmitPendingDropped(P, 4, "no such actor loaded");
             continue;
         }
         if (refused) {
             Log("  [DEFER] wound #%ld for 0x%08X dropped: they are refused now", P.seq, fid);
+            EmitPendingDropped(P, 1, "immune");
             continue;
         }
         // The hit sink's cooldownMs for a blow; the element's floor for magic
@@ -19656,14 +20283,16 @@ static void ReplayPendingWounds(u32 fid, const char* why)
         // body, is what enforces 750 frost / 1000 shock; this is the backstop).
         const DWORD cd = (P.W.fam == armour::kMagic) ? std::max<DWORD>(DWORD(g_cfg.cooldownMs), 500u)
                                                      : DWORD(g_cfg.cooldownMs);
-        if (lastCutParkedMs >= 0.0 && P.queuedMs - lastCutParkedMs < double(cd)) {
+        if (P.cmdTicket == 0 && lastCutParkedMs >= 0.0 && P.queuedMs - lastCutParkedMs < double(cd)) {
             Log("  [DEFER] wound #%ld for 0x%08X dropped: parked %.0f ms after the one just cut, inside the %u ms cooldown",
                 P.seq, fid, P.queuedMs - lastCutParkedMs, unsigned(cd));
             continue;
         }
         Log("==================================================================");
         Log("[DEFER] 0x%08X: wound #%ld cut %.0f ms after the blow (%s)", fid, P.seq, NowMs() - P.queuedMs, why);
-        g_sepRan = false; g_sepChanged = false;
+        g_sepRan = false; g_sepChanged = false; g_sepTaken = 0;
+        g_deferCmdTicket = P.cmdTicket;
+        g_deferCmdVerb = (P.cmdTicket != 0 && !P.cmdVerb.empty()) ? P.cmdVerb.c_str() : nullptr;
         if (WoundActor(refr, P.seedBone.empty() ? nullptr : P.seedBone.c_str(),
                        P.haveAim ? &P.aim : nullptr, P.W) > 0 || g_sepChanged) {
             lastCutParkedMs = P.queuedMs;
@@ -19672,6 +20301,13 @@ static void ReplayPendingWounds(u32 fid, const char* why)
                 jt->second.lastCut = GetTickCount();
                 if (P.W.fam == armour::kMagic) jt->second.lastMagicCut = jt->second.lastCut;
             }
+        }
+        g_deferCmdTicket = 0;
+        g_deferCmdVerb = nullptr;
+        if (P.cmdTicket != 0) {
+            const int r = !g_sepRan ? 2 : !g_sepChanged ? 3 : 0;
+            Done(fid, P.cmdTicket, P.cmdVerb.empty() ? "wound" : P.cmdVerb.c_str(), P.W.caller, r,
+                 r == 0 ? std::to_string(g_sepTaken) : r == 2 ? "no body" : "nothing to take");
         }
     }
 }
@@ -19753,6 +20389,7 @@ static void SweepPendingWounds()
                 : bt == g_bodies.end() ? "they left the registry (forgotten or evicted) before their rebuild landed"
                 : !bt->second.live    ? "their rebuild never landed and they are still cold"
                                       : "their rebuild never landed", g_cfg.woundDeferMaxMs);
+            EmitPendingDropped(P, 2, "rebuild timed out");
             g_pendingWounds.erase(g_pendingWounds.begin() + std::ptrdiff_t(i));
             continue;
         }
@@ -19831,7 +20468,7 @@ static std::set<u32> g_notFlesh;
 // NOT CLEARED WHEN THEY UNLOAD, unlike g_notFlesh above. That set is about
 // what they are WEARING, which changes. This one is about their RACE, which does
 // not.
-static std::set<u32> g_refused;
+static std::unordered_map<u32, u32> g_refused;
 static double g_refusedAt = -1e9;
 
 // Same file convention as FleshCore.ask.txt: decimal, SIGNED, separated by any
@@ -20010,13 +20647,20 @@ static void LoadRefusals()
         int idSigned = 0;
         if (std::sscanf(p, "%d", &idSigned) != 1) break;
         const u32 fid = u32(idSigned);
-        if (fid && g_refused.size() < 4096 && g_refused.insert(fid).second) {
-            Log("[GATE] 0x%08X refused by the script -- they are immune from here on"
-                " (their race is not one this mod dresses)", fid);
-            // Anything already built for them goes now, so a lattice made before
-            // the answer arrived cannot be cut later.
-            if (g_bodies.erase(fid))
-                Log("       ... and the lattice already built for them was released");
+        if (fid && g_refused.size() < 4096) {
+            const u32 raceId = ActorRaceId(fid);
+            if (raceId) {
+                auto rit = g_refused.find(fid);
+                if (rit == g_refused.end() || rit->second != raceId) {
+                    g_refused[fid] = raceId;
+                    Log("[GATE] 0x%08X (race 0x%08X) refused by the script -- immune while this race", fid, raceId);
+                    if (g_bodies.erase(fid)) {
+                        ClearBodyMirror(fid);
+                        g_activeBodyCountAtomic = g_bodies.size();
+                        Log("       ... and the lattice already built for them was released");
+                    }
+                }
+            }
         }
         while (*p && *p != '|' && *p != ';' && *p != '\n' && *p != '\r') ++p;
     }
@@ -20214,6 +20858,19 @@ static bool RaceGateRefuses(u32 fid)
     return enforce;
 }
 
+static u32 ActorRaceId(u32 fid)
+{
+    if (!fid || HandsOff()) return 0;
+    const void* refr = LookupForm(fid, fact::kFormType_ACHR);
+    if (!refr || !Readable(refr, fact::kActor_raceSpan)) return 0;
+    const void* rf = nullptr;
+    if (!Peek(refr, fact::kActor_race, &rf) || !rf || !Readable(rf, fact::kRace_readSpan)) return 0;
+    std::uint8_t rt = 0; u32 race = 0;
+    if (!Peek(rf, fact::kForm_formType, &rt) || rt != fact::kFormType_Race || !Peek(rf, fact::kForm_formID, &race))
+        return 0;
+    return race;
+}
+
 bool IsBeastActorHelper(u32 fid)
 {
     if (!fid || HandsOff()) return false;
@@ -20225,6 +20882,9 @@ bool IsBeastActorHelper(u32 fid)
     if (!Peek(rf, fact::kForm_formType, &rt) || rt != fact::kFormType_Race || !Peek(rf, fact::kForm_formID, &race))
         return false;
     if (race == 0x00013740u || race == 0x0008883Au || race == 0x00013745u || race == 0x00088845u)
+        return true;
+    std::uint32_t flags = 0;
+    if (Peek(rf, fact::kRace_flags, &flags) && !(flags & fact::kRaceFlag_Playable) && !RaceGateAdmits(race))
         return true;
     const char* edp = nullptr; const char* ed = nullptr;
     if (Peek(rf, fact::kRace_editorID, &edp) && edp && (ed = SafeStr(edp))) {
@@ -20271,7 +20931,16 @@ static bool Refused(u32 fid)
     { const char* who = nullptr; if (Immune(fid, who)) return true; }
     if (RaceGateRefuses(fid)) return true;
     if (fid >= 0xFF000000u && IsNgdSpawnedHeadActor(fid)) return true;
-    return fid && g_refused.find(fid) != g_refused.end();
+    if (!fid) return false;
+    Guard lk(&g_csBodies);
+    auto it = g_refused.find(fid);
+    if (it == g_refused.end()) return false;
+    const u32 curRace = ActorRaceId(fid);
+    if (!curRace || curRace != it->second) {
+        g_refused.erase(it);
+        return false;
+    }
+    return true;
 }
 
 // IS THIS WORTH VOXELISING? -- asked with a tree walk and a texture read, and
@@ -20392,9 +21061,15 @@ static u32 Load_ProcessEventBody(void*, const void* ev, void*)
             // reads, printed where it changes, so a test log's peak is a
             // line and not a count of lines (an earlier test log could not say).
             double since = 0;
-            if (PlacedNote3D(fid, on != 0, &since)) {
-                Log("[PLACE] 0x%08X %s %.1f ms after the engine placed it (%d of ours with 3D)", fid,
-                    on ? "GOT its 3D" : "lost its 3D", since, LivePieceCount());
+            bool firstTime = false;
+            if (PlacedNote3D(fid, on != 0, &since, &firstTime)) {
+                if (on && firstTime)
+                    Log("[PLACE] 0x%08X GOT its 3D %.1f ms after the engine placed it (%d of ours with 3D)",
+                        fid, since, LivePieceCount());
+                else if (on)
+                    Log("[PLACE] 0x%08X reloaded its 3D (%d of ours with 3D)", fid, LivePieceCount());
+                else
+                    Log("[PLACE] 0x%08X lost its 3D (%d of ours with 3D)", fid, LivePieceCount());
                 // Bookkeeping only: this thread never touches the piece's 3D.
                 TintOnGot(fid, on != 0);
             }
@@ -20450,12 +21125,21 @@ static u32 Load_ProcessEventBody(void*, const void* ev, void*)
             g_activeBodyCountAtomic = g_bodies.size();
             Log("[LOAD] 0x%08X unloaded -- lattice released", fid);
         }
+        for (std::size_t pi = 0; pi < g_pendingWounds.size(); ) {
+            if (g_pendingWounds[pi].fid == fid) {
+                EmitPendingDropped(g_pendingWounds[pi], 4, "actor unloaded");
+                g_pendingWounds.erase(g_pendingWounds.begin() + std::ptrdiff_t(pi));
+            } else {
+                ++pi;
+            }
+        }
         // Prune unloaded actors from pending dressing queue (#9 F4)
         for (std::size_t di = 0; di < g_dress.size(); ) {
             if (g_dress[di] == fid) g_dress.erase(g_dress.begin() + std::ptrdiff_t(di));
             else ++di;
         }
         g_dressNeed.erase(fid);
+        g_dressFinalMask.erase(fid);
         // AND THE WARM THREAD STANDS BACK: an unload is a cell in
         // motion, and a walk over an actor whose neighbours are being freed
         // is the worst moment for one. See WarmThread.
@@ -21295,6 +21979,9 @@ static u32 Equip_ProcessEventBody(void*, const void* ev, void*)
     RosterSee(fid);
     static volatile long said = 0;
     Guard lk(&g_csBodies);
+    g_dressFinalMask.erase(fid);
+    static std::map<u32, DWORD> againAt;   // under g_csBodies
+    const bool justLoaded = IsGameThreadStalledOrInTransition(12000ULL);
     auto it = g_bodies.find(fid);
     if (it == g_bodies.end() || !it->second.live) {
         // ---- THEY CHANGED THEIR CLOTHES, AND THE CACHE HAD WRITTEN THEM OFF ----
@@ -21314,13 +22001,11 @@ static u32 Equip_ProcessEventBody(void*, const void* ev, void*)
         // warm thread once more, a moment later than the event (the biped is
         // rebuilt after it), debounced so a strip of eight items is one walk.
         // A horse that changes its saddle costs one walk on the worker.
-        static std::map<u32, DWORD> againAt;   // under g_csBodies
         // NOT THE LOAD'S OWN EQUIPS. Every actor in a cell dresses
         // itself as it loads, and an earlier test log shows the sink queuing
         // the whole cell -- guards, horses, everybody -- ten walks a second
         // for ten seconds after each of ten loads. The object-loaded path is
         // what pre-warms at a load; the sink is for a change AFTER it.
-        const bool justLoaded = IsGameThreadStalledOrInTransition(12000ULL);
         if (g_armed && g_cfg.prewarm && !HandsOff()) {
             const DWORD now = GetTickCount();
             auto ag = againAt.find(fid);
@@ -21343,11 +22028,24 @@ static u32 Equip_ProcessEventBody(void*, const void* ev, void*)
         }
         return 0;
     }
-    g_dressFinalMask.erase(fid);
     it->second.hotTick = GetTickCount();
-    if (Wounded(it->second) || it->second.partsLost != 0 || it->second.headOff) {
+    const bool wounded = Wounded(it->second) || it->second.partsLost != 0 || it->second.headOff;
+    if (wounded) {
         it->second.equipFastRebuild = true;
         WatchFrom(fid);
+    }
+    if (!on) {
+        it->second.asked = false;
+        it->second.askAgain = 0;
+        if (!wounded && g_armed && g_cfg.prewarm && !HandsOff() && !justLoaded) {
+            const DWORD now = GetTickCount();
+            auto ag = againAt.find(fid);
+            if (ag == againAt.end() || DWORD(now - ag->second) > 1500u) {
+                if (againAt.size() > 512) againAt.clear();
+                againAt[fid] = now;
+                QueueWarmLater(fid, "unequipped item", 250);
+            }
+        }
     }
     if (InterlockedIncrement(&said) <= 16)
         Log("[EQUIP] 0x%08X %s 0x%08X -- watching them closely", fid,
@@ -21521,6 +22219,7 @@ static void RestoreEverything()
             if (bt == g_bodies.end()) continue;
             if (std::find(untouched.begin(), untouched.end(), fid) != untouched.end()) {
                 // their 3D is gone or moved: every pointer is stale, so they are forgotten
+                ClearBodyMirror(fid);
                 g_bodies.erase(bt); forgotten.push_back(fid);
                 memos += g_tintMemo.erase(fid);  // theirs alone: the rest keep their reading
                 continue;
@@ -21542,6 +22241,7 @@ static void RestoreEverything()
         // as it does at a load (RetireAcrossLoad). g_csBodies is held (lk2).
         {
             const unsigned parked = unsigned(g_pendingWounds.size());
+            for (const PendingWound& P : g_pendingWounds) EmitPendingDropped(P, 2, "restored");
             g_pendingWounds.clear();
             if (parked)
                 Log("[RESTORE] %u parked wound(s) dropped: they predate the cast, and a restore means whole", parked);
@@ -23479,8 +24179,33 @@ struct Vortex {
 };
 struct HealJob {
     long ticket = 0; std::string caller; u32 fid = 0;
-    float rate = 1.0f; double lastMs = 0.0, lastRedrawMs = 0.0; float carry = 0.0f; int healed = 0;
+    float rate = 1.0f; double lastMs = 0.0; float carry = 0.0f; int healed = 0;
+    double waitingSince = 0.0;         // when their 3D was first found gone or changed, or 0
+    const char* waitingFor = nullptr;  // why it waits (WhyNotCurrent), as last logged
 };
+static const double kHealStepMs = 1000.0;
+static const int    kHealPasses = 10;      // most passes over the cells in one step: one for each default 100 ms tick
+static const double kHealWaitMs = 120000.0;
+// Null while they are drawn from what this body was read from, or which sign
+// says they are not. These are the signs RecheckParkedBody uses: the root, the
+// shape count, the identity, and the records under the same instances. A change
+// of clothes can keep the root, so RootIsCurrent alone would miss it. As there,
+// CheckLiveRaw comes last, and can re-cut them in place. This walks their 3D, so
+// it is not for every tick. With the re-read watch off (R 0), nothing is
+// scheduled to read them again: the next wound usually does. Caller holds
+// g_csBodies, on the game's thread.
+static const char* WhyNotCurrent(Body& B)
+{
+    const void* root = LiveRootOf(B.formID);
+    if (!root) return "no 3D";
+    if (root != B.root) return "new root";
+    std::uint64_t ids = 0;
+    const int count = WalkQuiet(root, &ids);
+    if (count != B.nGeom) return "shape count";
+    if (count <= kMaxShapes && ids != B.walkMix) return "identity";
+    if (CheckLiveRaw(B, nullptr, nullptr, count <= kMaxShapes) > 0) return "vertex data";
+    return nullptr;
+}
 static std::vector<Vortex>   g_vortex;
 static std::vector<HealJob>  g_heals;
 static volatile long g_hookInFlight = 0;
@@ -23512,13 +24237,21 @@ static bool RefPosition(const void* refr, float out[3])
 }
 // Run one wound for a command or a vortex; answer with the
 // result codes. Called with g_csBodies held.
-static int CommandWound(const void* refr, u32 fid, Aim* aim, const Wound& W, unsigned& takenOut)
+// Returns -1 when deferred off the main thread (FL_Done will fire on replay).
+static int CommandWound(const void* refr, u32 fid, Aim* aim, const Wound& W, unsigned& takenOut,
+                        long cmdTicket = 0, const char* cmdVerb = nullptr)
 {
     takenOut = 0;
     { const char* who = nullptr; if (Immune(fid, who)) return 1; }
     if (Refused(fid)) return 1;
     g_sepRan = false; g_sepChanged = false; g_sepTaken = 0;
+    g_deferCmdTicket = cmdTicket;
+    g_deferCmdVerb = cmdVerb;
+    g_deferWasParked = false;
     WoundActor(refr, nullptr, aim, W);
+    g_deferCmdTicket = 0;
+    g_deferCmdVerb = nullptr;
+    if (g_deferWasParked) { g_deferWasParked = false; return -1; }
     if (!g_sepRan) return 2;
     takenOut = g_sepTaken;
     if (!g_sepChanged) return 3;
@@ -23603,8 +24336,9 @@ static void RunCommand(const Cmd& c)
         Log("[CMD] %s #%ld from %s on 0x%08X: %s %.1f depth %d parts 0x%X anchor %s (%s bridge)", v.c_str(), c.ticket, c.caller.c_str(), fid,
             flesh::Lattice::FormName(W.form), W.size, W.depth, unsigned(W.parts), flesh::AnchorName(W.anchor), isCombatCmd ? "combat" : "system");
         unsigned taken = 0;
-        const int r = CommandWound(refr, fid, ap, W, taken);
-        Done(fid, c.ticket, v.c_str(), c.caller, r, r == 0 ? std::to_string(taken) : r == 1 ? "immune" : r == 2 ? "no body" : "nothing to take");
+        const int r = CommandWound(refr, fid, ap, W, taken, c.ticket, v.c_str());
+        if (r >= 0)
+            Done(fid, c.ticket, v.c_str(), c.caller, r, r == 0 ? std::to_string(taken) : r == 1 ? "immune" : r == 2 ? "no body" : "nothing to take");
         return;
     }
     if (v == "restore") {
@@ -23623,9 +24357,14 @@ static void RunCommand(const Cmd& c)
             // As the Restore spell does after RestoreEveryBody: forget them, so
             // the next wound reads their live, whole 3D instead of a lattice
             // whose partsLost still names limbs they have back.
+            ClearBodyMirror(fid);
             g_bodies.erase(fid);
+            g_activeBodyCountAtomic = g_bodies.size();
             cells = -1;
-        } else RestorePartial(it->second, parts, mask, cells);
+        } else {
+            if (WhyNotCurrent(it->second)) { Done(fid, c.ticket, "restore", c.caller, 2, "their 3D is gone or changed"); return; }
+            RestorePartial(it->second, parts, mask, cells);
+        }
         Emit("FL_Restored", fid, float(c.ticket), (parts ? PartsList(parts) : std::string("all")) + "|" + std::to_string(mask) + "|" + c.caller);
         Done(fid, c.ticket, "restore", c.caller, 0, cells < 0 ? "whole" : std::to_string(cells));
         return;
@@ -23638,7 +24377,7 @@ static void RunCommand(const Cmd& c)
         h.rate = NumReal(arg(1)) ? float(std::atof(arg(1).c_str())) : 4.0f;
         if (h.rate < 0.1f) h.rate = 0.1f;
         if (h.rate > 500.0f) h.rate = 500.0f;
-        h.lastMs = NowMs(); h.lastRedrawMs = h.lastMs;
+        h.lastMs = NowMs();
         for (HealJob& o : g_heals) if (o.fid == fid) { if (o.ticket) Done(fid, o.ticket, "heal", o.caller, 5, "replaced"); o.fid = 0; }
         g_heals.push_back(h);
         Log("[CMD] heal #%ld from %s on 0x%08X at %.1f cells/s", c.ticket, c.caller.c_str(), fid, h.rate);
@@ -23951,39 +24690,84 @@ static void StepHeals()
         auto it = g_bodies.find(h.fid);
         if (it == g_bodies.end() || !it->second.live) { if (h.ticket) Done(h.fid, h.ticket, "heal", h.caller, 4, "their body is gone"); g_heals.erase(g_heals.begin() + i); continue; }
         Body& B = it->second;
-        const double dt = (now - h.lastMs) / 1000.0; h.lastMs = now;
-        h.carry += h.rate * float(dt);
-        int budget = int(h.carry); h.carry -= float(budget);
-        int did = 0;
-        if (budget > 0) {
-            B.lat.Rejoin();    // a heal feeds along links, and a cut took them out
-            // Innermost layer first (bone before muscle before fat before
-            // skin), and only where a live neighbour can feed it.
-            for (auto& ck : B.lat.cells) {
-                if (did >= budget) break;
-                flesh::Cell& C = ck.second;
-                if (!C.gone) continue;
-                bool fed = false;
-                for (const flesh::Key& nk : B.lat.Neighbours(ck.first)) {
-                    auto nc = B.lat.cells.find(nk);
-                    if (nc != B.lat.cells.end() && !nc->second.Empty()) { fed = true; break; }
-                }
-                if (!fed) continue;
-                u32 bit = 0; for (u32 m = C.gone; m; m >>= 1, ++bit) {}
-                C.gone &= ~(1u << (bit - 1));
-                ++did;
-            }
-        }
-        h.healed += did;
         bool left = false; u32 stillGone = 0;
-        for (const auto& ck : B.lat.cells) if (ck.second.gone) { left = true; stillGone |= 1u << ck.second.part; }
-        if (did && (now - h.lastRedrawMs >= 1000.0 || !left)) {
-            const u32 wholeAgain = B.partsLost & ~stillGone;
-            if (wholeAgain & (1u << unsigned(flesh::Part::Head))) { SetHairHidden(B, false); B.headOff = false; }
-            B.partsLost &= stillGone;
-            B.gen = NextGen();
-            if (void* dev = Device()) Redraw(B, dev, true);
-            h.lastRedrawMs = now;
+        const auto look = [&] {
+            left = false; stillGone = 0;
+            for (const auto& ck : B.lat.cells) if (ck.second.gone) { left = true; stillGone |= 1u << ck.second.part; }
+        };
+        look();
+        // With nothing left to regrow it is done, whatever has become of their
+        // 3D, because it writes nothing there. Otherwise it takes one step a
+        // second, as often as it redraws.
+        if (left) {
+            if (now - h.lastMs < kHealStepMs) { ++i; continue; }
+            const double dt = (now - h.lastMs) / 1000.0; h.lastMs = now;
+            // NOT ON A 3D THEY ARE NO LONGER DRAWN FROM. A heal can outlast an
+            // area change or a change of clothes, and its redraw would then
+            // write through pointers to the old 3D. So each step, and each
+            // redraw with it, first checks for that. If it has changed, the heal
+            // waits for their body to be read again, without saving up healing
+            // for that time. One that was asked for gives up if that takes too
+            // long, so its caller gets an answer. An automatic one waits while
+            // its rule is on, because StepResets would just start it again.
+            if (const char* why = WhyNotCurrent(B)) {
+                if (h.waitingSince == 0.0) h.waitingSince = now;
+                if (!h.waitingFor || std::strcmp(h.waitingFor, why) != 0) {
+                    h.waitingFor = why;
+                    Log("[HEAL] #%ld: 0x%08X: healing waits for their body to be read again (%s)",
+                        h.ticket, h.fid, why);
+                }
+                if (h.ticket) {
+                    if (now - h.waitingSince >= kHealWaitMs) {
+                        Log("[HEAL] #%ld: 0x%08X's body was not read again in %.0f s -- the heal ends after %d cell(s)",
+                            h.ticket, h.fid, kHealWaitMs / 1000.0, h.healed);
+                        Done(h.fid, h.ticket, "heal", h.caller, 4, "their 3D is gone or changed");
+                        g_heals.erase(g_heals.begin() + i); continue;
+                    }
+                } else if (!g_hq.on || (g_hq.resetAfter <= 0.0f && g_hq.resetHp <= 0)) {
+                    g_heals.erase(g_heals.begin() + i); continue;   // its rule is off
+                } else if (g_hq.resetRate > 0.0f) {
+                    h.rate = g_hq.resetRate;
+                }
+                // At rate 0 (put back at once) it stays, at the rate it has. Without it,
+                // StepResets would restore them now, on the 3D just found out of date.
+                ++i; continue;
+            }
+            h.waitingSince = 0.0; h.waitingFor = nullptr;
+            h.carry += h.rate * float(dt);
+            int budget = int(h.carry); h.carry -= float(budget);
+            int did = 0;
+            if (budget > 0) B.lat.Rejoin();    // a heal feeds along links, and a cut took them out
+            // One pass takes one layer at most from each cell, so it is repeated
+            // until the step's budget is spent or a pass heals nothing.
+            for (int pass = 0, before = -1; pass < kHealPasses && did < budget && did != before; ++pass) {
+                before = did;
+                // Innermost layer first (bone before muscle before fat before
+                // skin), and only where a live neighbour can feed it.
+                for (auto& ck : B.lat.cells) {
+                    if (did >= budget) break;
+                    flesh::Cell& C = ck.second;
+                    if (!C.gone) continue;
+                    bool fed = false;
+                    for (const flesh::Key& nk : B.lat.Neighbours(ck.first)) {
+                        auto nc = B.lat.cells.find(nk);
+                        if (nc != B.lat.cells.end() && !nc->second.Empty()) { fed = true; break; }
+                    }
+                    if (!fed) continue;
+                    u32 bit = 0; for (u32 m = C.gone; m; m >>= 1, ++bit) {}
+                    C.gone &= ~(1u << (bit - 1));
+                    ++did;
+                }
+            }
+            h.healed += did;
+            if (did) {
+                look();
+                const u32 wholeAgain = B.partsLost & ~stillGone;
+                if (wholeAgain & (1u << unsigned(flesh::Part::Head))) { SetHairHidden(B, false); B.headOff = false; }
+                B.partsLost &= stillGone;
+                B.gen = NextGen();
+                if (void* dev = Device()) Redraw(B, dev, true);
+            }
         }
         if (!left) {
             Emit("FL_Restored", h.fid, float(h.ticket), "all|0|" + h.caller);
@@ -24033,14 +24817,16 @@ static void StepResets()
         if (it == g_bodies.end()) continue;
         if (g_hq.resetRate > 0.0f) {
             HealJob h; h.ticket = 0; h.caller = "HQ"; h.fid = due[i]; h.rate = g_hq.resetRate;
-            h.lastMs = NowMs(); h.lastRedrawMs = h.lastMs;
+            h.lastMs = NowMs();
             g_heals.push_back(h);
             Log("[HQ] 0x%08X heals back at %.1f cells/s -- %s says so", due[i], double(h.rate), why[i]);
         } else {
             RestoreStats st;
             if (RestoreOneBody(due[i], it->second, Device(), st)) {
                 Log("[HQ] 0x%08X is put back whole -- %s says so", due[i], why[i]);
+                ClearBodyMirror(due[i]);
                 g_bodies.erase(due[i]);
+                g_activeBodyCountAtomic = g_bodies.size();
                 Emit("FL_Restored", due[i], 0.0f, "all|0|HQ");
             } else {
                 it->second.lastCut = 0;   // their 3D is gone or moved: nothing to put back
@@ -24335,7 +25121,9 @@ static void RunPendingTestStrike()
         RestoreStats st;
         const bool ok = RestoreOneBody(fid, it->second, Device(), st);
         if (ok) {
+            ClearBodyMirror(fid);
             g_bodies.erase(fid);
+            g_activeBodyCountAtomic = g_bodies.size();
             Emit("FL_Restored", fid, 0.0f, "all|0|Tester");
         }
         std::string rep = std::string("[RESTORED] ") + targetLabel +
@@ -24360,7 +25148,9 @@ static void RunPendingTestStrike()
         bool notEligible = false;
         if (!Voxelise(B, root, &notEligible)) {
             if (notEligible) { B.formID = fid; RequestDressing(B); }
+            ClearBodyMirror(fid);
             g_bodies.erase(fid);
+            g_activeBodyCountAtomic = g_bodies.size();
             std::string rep = std::string("[TESTER] Target ") + targetLabel +
                 " is being dressed with interior flesh/bone meshes; wait 2 seconds and click Test Strike again.";
             { Guard lkP(&g_csPanel); g_lastTestReport = rep; }
@@ -24864,6 +25654,7 @@ static void ForgetEveryBody(const char* why)
     // just forgot (RetireAcrossLoad has already emptied both; this keeps the
     // forget complete when it is called on its own).
     PlacedForgetAll();
+    for (const PendingWound& P : g_pendingWounds) EmitPendingDropped(P, 2, "forgotten");
     g_pendingWounds.clear();
     // The hooks' own state describes the timeline being left.
     g_vortex.clear(); g_heals.clear(); g_track.clear();
@@ -25117,7 +25908,7 @@ static void LoadCallback(SKSESerializationInterface* intfc)
 
 // PUT THE WOUNDS BACK, GOING AND GETTING EACH TARGET RATHER THAN WAITING.
 //
-// Runs on PostLoadGame, on the main thread, after ForgetEveryBody has cleared
+// Runs on PostLoadGame (dispatched from the loading thread), after ForgetEveryBody has cleared
 // the old timeline. For each target the save remembers: find them, check they have
 // 3D, build their lattice exactly as the pre-warm does -- Voxelise seeds itself
 // from g_restore, so the reapply and the section recount happen inside it --
@@ -25201,7 +25992,7 @@ static void RestoreFromSave()
 // been enough to make them look right again.
 //
 // So a restored body is WATCHED for a while: the same two tests WoundActor
-// makes, run on the main thread through SKSE's task queue, and the same
+// makes, run through SKSE's task queue, and the same
 // remedy -- re-voxelise, which replays their own remembered damage into the
 // fresh lattice, then re-cut. It is a no-op when nothing changed, so it costs
 // one pointer compare and one bounded tree walk per body per half second, and
@@ -25270,11 +26061,53 @@ static void WatchOne(u32 fid)
         return;
     }
     Log("==================================================================");
-    Log("[LOAD] 0x%08X had their 3D rebuilt after the load (%s) -- re-cutting them",
+    Log("[LOAD] 0x%08X had their 3D rebuilt after the load (%s) -- checking revive / queuing rebuild",
         fid, rootChanged ? "new root" : "same root, different shape count");
+    {
+        const DWORD now = GetTickCount();
+        float curHpChk = 0.0f, maxHpChk = 0.0f;
+        const bool haveHpChk = ReadHealth(refr, curHpChk, maxHpChk);
+        if (haveHpChk && curHpChk <= 0.0f && (Wounded(B) || B.partsLost != 0)) {
+            B.wasDead = true;
+        }
+        if (B.wasDead && haveHpChk && curHpChk > 1.0f) {
+            g_reviving[fid] = now ? now : 1;
+            RestoreActorProtectionFlags(fid);
+            Emit("FL_Restored", fid, 0.0f, "resurrect|0|FleshCore");
+            Log("[LOAD] 0x%08X: detected alive after death (HP %.1f) -- resetting FleshCore wounds",
+                fid, double(curHpChk));
+        }
+        auto rv = g_reviving.find(fid);
+        if (rv != g_reviving.end()) {
+            const bool reviving = LONG(now - rv->second) <= kReviveWindowMs;
+            g_reviving.erase(rv);
+            if (reviving) {
+                B.ledger.clear();
+                for (auto& ck : B.lat.cells) ck.second.gone = 0;
+                B.partsLost = 0; B.restored = 0; B.headOff = false; B.lastCut = 0; B.wasDead = false;
+                g_restore.erase(fid);
+                g_dressFinalMask.erase(fid);
+                B.gen = NextGen();
+                SyncBodyMirror(B);
+                B.asked = false;
+                B.askAgain = 0;
+                Log("[LOAD] 0x%08X: revived -- cleared saved wounds before rebuild", fid);
+            }
+        }
+    }
+    if (!B.rereadPending && QueueHitRebuild(B, fid, root, rootChanged ? "watch: new root" : "watch: shape count")) {
+        return;
+    }
+    if (B.rereadPending) return;
+    if (g_cfg.reread) return;
     const u32 prevLost = B.partsLost;
     const bool prevHeadOff = B.headOff;
-    if (!Voxelise(B, root)) { g_bodies.erase(fid); g_activeBodyCountAtomic = g_bodies.size(); return; }
+    if (!Voxelise(B, root)) {
+        ClearBodyMirror(fid);
+        g_bodies.erase(fid);
+        g_activeBodyCountAtomic = g_bodies.size();
+        return;
+    }
     B.partsLost |= prevLost;
     if (prevHeadOff) B.headOff = true;
     auto ritW = g_restore.find(fid);
@@ -25341,7 +26174,7 @@ static DWORD WINAPI WatchThreadBody(LPVOID)
         }
         if (InterlockedCompareExchange(&g_watchInFlight, 1, 0) != 0) continue;
         TaskObj* t = new TaskObj{ &g_watchVtbl };
-        g_task->AddTask(t);      // SKSE runs it on the game's own thread
+        g_task->AddTask(t);      // SKSE runs it with its other tasks, one at a time (top of this file)
     }
     return 0;
 }
@@ -25933,6 +26766,7 @@ static void RereadLandRunBody(void* self)
                     if (g_pendingWounds[i].fid == J->fid) {
                         Log("  [DEFER] wound #%ld for 0x%08X dropped: they left the registry (forgotten or evicted) before their rebuild landed",
                             g_pendingWounds[i].seq, J->fid);
+                        EmitPendingDropped(g_pendingWounds[i], 2, "forgotten before rebuild");
                         g_pendingWounds.erase(g_pendingWounds.begin() + std::ptrdiff_t(i));
                     } else ++i;
                 }
@@ -25948,6 +26782,7 @@ static void RereadLandRunBody(void* self)
                     if (g_pendingWounds[i].fid == J->fid) {
                         Log("  [DEFER] wound #%ld for 0x%08X dropped: their 3D went away before they could be rebuilt",
                             g_pendingWounds[i].seq, J->fid);
+                        EmitPendingDropped(g_pendingWounds[i], 2, "3D went away");
                         g_pendingWounds.erase(g_pendingWounds.begin() + std::ptrdiff_t(i));
                     } else ++i;
                 }
@@ -25976,6 +26811,7 @@ static void RereadLandRunBody(void* self)
                         Log("  [DEFER] wound #%ld for 0x%08X dropped: %s", g_pendingWounds[i].seq, J->fid,
                             J->notEligible ? "nothing of ours on them -- their interior is asked for instead"
                                            : "not readable as flesh");
+                        EmitPendingDropped(g_pendingWounds[i], 2, J->notEligible ? "no body fill" : "not readable as flesh");
                         g_pendingWounds.erase(g_pendingWounds.begin() + std::ptrdiff_t(i));
                     } else ++i;
             }
@@ -26123,6 +26959,7 @@ static DWORD WINAPI RereadWorkerBody(LPVOID)
             g_rereadQ.erase(g_rereadQ.begin());
         }
         if (!J) continue;
+        g_lastForgetTick = 0;
         ForgetMemory();
         // STILL THEM, STILL THAT 3D, RIGHT NOW -- and not from before a load.
         // The build reads engine memory for a hundred milliseconds or more;
@@ -26618,10 +27455,25 @@ struct PlacedInfo {
     double got3DAt = 0;
     bool throwRefSet = false;
     float throwRef[3] = {0.0f, 0.0f, 0.0f};
+    // Articulated multi-joint shard telemetry
+    bool articulated = false;
+    int  articBones = 0;
+    int  articJoints = 0;
+    int  part = 0;
+    chunknif::ArticPose articPose;
+    bool birthCaptured = false;
+    float birthErrDeg = 0.0f;
+    float lastMaxDeltaDeg = 0.0f;
+    float lastMaxDist = 0.0f;
+    bool lastFinite = true;
+    bool articLogged = false;
+    std::vector<float> birthRelR; // 9 floats per bone in articPose.bones
     PlacedInfo() = default;
     PlacedInfo(double w, const PlaceJob& PJ, const PlacePiece& P, const void* a, unsigned long long pl)
         : when(w), has3D(false), filled(true), hasTint(PJ.hasTint), skinBlocks(P.skinBlocks),
-          section(P.section), seq(PJ.seq), victim(PJ.victim), rel(P.rel), acti(a), place(pl)
+          section(P.section), seq(PJ.seq), victim(PJ.victim), rel(P.rel), acti(a), place(pl),
+          articulated(P.articulated), articBones(P.articBones), articJoints(P.articJoints),
+          part(P.part), articPose(P.articPose)
     {
         tint[0] = PJ.tint[0]; tint[1] = PJ.tint[1]; tint[2] = PJ.tint[2];
         accTex0 = P.accTex0; skinTex0 = P.skinTex0;
@@ -26631,7 +27483,8 @@ static std::map<u32, PlacedInfo> g_placedLive;
 // THE THROW WATCH'S LIST: pieces whose 3D has arrived and whose throw has not
 // been timed yet, by FormID and placement number (a reused FormID is a new
 // placement). At most 64; g_csPlace. g_throwWatchN is its size, read without
-// the lock, so a frame with nothing to watch costs one load.
+// the lock, so a frame with nothing to watch costs a load and one interlocked
+// compare-exchange.
 struct ThrowWatchEntry { u32 fid; unsigned long long place; };
 static std::vector<ThrowWatchEntry> g_throwWatch;
 static volatile long g_throwWatchN = 0;
@@ -26642,20 +27495,40 @@ static bool g_placeSaid = false;
 // The created-ref sink's one question: is this piece FleshCore's -- and if so, note
 // whether its 3D is there now. `msSincePlaced` is how long after the engine
 // placed it the answer arrived.
-static bool PlacedNote3D(u32 fid, bool on, double* msSincePlaced)
+static bool PlacedNote3D(u32 fid, bool on, double* msSincePlaced, bool* firstTime)
 {
+    if (firstTime) *firstTime = false;
     if (!g_locksReady) return false;
     Guard lk(&g_csPlace);
     auto it = g_placedLive.find(fid);
     if (it == g_placedLive.end()) return false;
-    if (msSincePlaced) *msSincePlaced = NowMs() - it->second.when;
+    const double now = NowMs();
     it->second.has3D = on;
-    if (on && it->second.got3DAt <= 0.0) {
-        it->second.got3DAt = NowMs();
+    if (!on) {
+        if (msSincePlaced) *msSincePlaced = 0.0;
+        for (std::size_t i = 0; i < g_throwWatch.size(); ) {
+            if (g_throwWatch[i].fid == fid)
+                g_throwWatch.erase(g_throwWatch.begin() + std::ptrdiff_t(i));
+            else
+                ++i;
+        }
+        InterlockedExchange(&g_throwWatchN, long(g_throwWatch.size()));
+        return true;
+    }
+    if (it->second.got3DAt <= 0.0) {
+        it->second.got3DAt = now;
+        if (firstTime) *firstTime = true;
+        DrawNewNote(fid, it->second.place, now);
+        if (msSincePlaced) *msSincePlaced = it->second.got3DAt - it->second.when;
         if (g_throwWatch.size() < 64) {
             g_throwWatch.push_back(ThrowWatchEntry{ fid, it->second.place });
             InterlockedExchange(&g_throwWatchN, long(g_throwWatch.size()));
         }
+    } else {
+        if (msSincePlaced) *msSincePlaced = 0.0;
+        // A 3D rebuilt inside the draw window: its new root gets the bit too, and loses it
+        // when the first one would have (the note keeps the first 3D's time).
+        if (now - it->second.got3DAt < kDrawNewMs) DrawNewNote(fid, it->second.place, it->second.got3DAt);
     }
     return true;
 }
@@ -26697,8 +27570,182 @@ static void PlacedForgetAll()
 // probe's task, FP 1) this reads the root position of each piece on the list
 // and says when it first moved SIDEWAYS by two units or more. Falling alone
 // moves a piece straight down; the throw gives it its sideways speed (a bounce
-// can too, so read the median over many pieces). Read-only, game thread, at
-// most twelve pieces a frame, one load and nothing else while the list is empty.
+// can too, so read the median over many pieces). Read-only, at most twelve
+// pieces a frame, and while the list is empty nothing but a load and one
+// interlocked compare-exchange.
+struct ArticNodePose { std::string name; float R[9]; float T[3]; };
+static void ArticWalkNodes(const void* o, int depth, int& visited, std::vector<ArticNodePose>& out)
+{
+    if (!o || depth > 8 || visited >= 256) return;
+    ++visited;
+    if (!IsA(o, "NiNode")) return;
+    if (const char* nm = NodeName(o)) {
+        if (Readable(o, fact::kAV_worldTranslate + 12)) {
+            ArticNodePose np;
+            np.name = nm;
+            if (Peek(o, fact::kAV_worldRotate, &np.R) && Peek(o, fact::kAV_worldTranslate, &np.T))
+                out.push_back(std::move(np));
+        }
+    }
+    const void* data = nullptr; std::uint16_t used = 0;
+    const void* arr = static_cast<const std::uint8_t*>(o) + fact::kNode_children;
+    if (!Peek(arr, fact::kNiTArr_data, &data) || !data) return;
+    if (!Peek(arr, fact::kNiTArr_freeIdx, &used) || used > 256) return;
+    for (std::uint16_t i = 0; i < used && visited < 256; ++i) {
+        const void* c = nullptr;
+        if (!Peek(data, i * sizeof(void*), &c)) break;
+        if (c) ArticWalkNodes(c, depth + 1, visited, out);
+    }
+}
+static float ArticAngleDiffDeg(const float A[9], const float B[9])
+{
+    // trace(A^T * B) = sum_{r,c} A[r,c] * B[r,c]
+    double tr = 0.0;
+    for (int k = 0; k < 9; ++k) tr += double(A[k]) * double(B[k]);
+    double cs = 0.5 * (tr - 1.0);
+    if (cs > 1.0) cs = 1.0;
+    if (cs < -1.0) cs = -1.0;
+    return float(std::acos(cs) * 57.29577951308232);
+}
+static void SampleArticShardPose(u32 fid, const void* d3, bool logEvent,
+                                 bool* outOk = nullptr, bool* outArtic = nullptr,
+                                 int* outBones = nullptr, int* outJoints = nullptr,
+                                 bool* outFinite = nullptr, float* outBirthErr = nullptr,
+                                 float* outMaxDelta = nullptr, float* outMaxDist = nullptr,
+                                 int* outPart = nullptr)
+{
+    if (outOk) *outOk = false;
+    chunknif::ArticPose pose;
+    unsigned long long place = 0;
+    bool artic = false, birthCap = false, logged = false;
+    int nB = 0, nJ = 0, part = 0;
+    float birthErrStored = 0.0f;
+    std::vector<float> birthRelStored;
+    {
+        Guard lk(&g_csPlace);
+        auto it = g_placedLive.find(fid);
+        if (it == g_placedLive.end()) return;
+        const PlacedInfo& I = it->second;
+        if (outOk) *outOk = true;
+        if (outArtic) *outArtic = I.articulated;
+        if (outBones) *outBones = I.articBones;
+        if (outJoints) *outJoints = I.articJoints;
+        if (outPart) *outPart = I.part;
+        if (!I.articulated || I.articPose.bones.size() < 2) {
+            if (outFinite) *outFinite = true;
+            if (outBirthErr) *outBirthErr = 0.0f;
+            if (outMaxDelta) *outMaxDelta = 0.0f;
+            if (outMaxDist) *outMaxDist = 0.0f;
+            return;
+        }
+        artic = true;
+        place = I.place;
+        pose = I.articPose;
+        birthCap = I.birthCaptured;
+        birthErrStored = I.birthErrDeg;
+        birthRelStored = I.birthRelR;
+        nB = I.articBones;
+        nJ = I.articJoints;
+        part = I.part;
+        logged = I.articLogged;
+    }
+    if (!artic || !d3) return;
+    int visited = 0;
+    std::vector<ArticNodePose> nodes;
+    ArticWalkNodes(d3, 0, visited, nodes);
+    const std::size_t K = pose.bones.size();
+    std::vector<bool> found(K, false);
+    std::vector<float> curR(K * 9, 0.0f), curT(K * 3, 0.0f);
+    bool finiteAll = true;
+    int matchedCount = 0;
+    for (std::size_t i = 0; i < K; ++i) {
+        for (const ArticNodePose& np : nodes) {
+            if (np.name == pose.bones[i].name) {
+                found[i] = true;
+                ++matchedCount;
+                for (int k = 0; k < 9; ++k) if (!std::isfinite(np.R[k])) finiteAll = false;
+                for (int k = 0; k < 3; ++k) if (!std::isfinite(np.T[k]) || std::fabs(np.T[k]) > 1e6f) finiteAll = false;
+                std::memcpy(&curR[i * 9], np.R, 36);
+                std::memcpy(&curT[i * 3], np.T, 12);
+                Orthonormalize3(&curR[i * 9]);
+                break;
+            }
+        }
+    }
+    if (matchedCount < 2) {
+        if (outFinite) *outFinite = finiteAll;
+        return;
+    }
+    float maxDist = 0.0f;
+    if (found[0]) {
+        for (std::size_t i = 1; i < K; ++i) {
+            if (!found[i]) continue;
+            const float dx = curT[i*3+0] - curT[0], dy = curT[i*3+1] - curT[1], dz = curT[i*3+2] - curT[2];
+            const float d = std::sqrt(dx*dx + dy*dy + dz*dz);
+            if (!std::isfinite(d)) finiteAll = false;
+            else if (d > maxDist) maxDist = d;
+        }
+    }
+    std::vector<float> relNow(K * 9, 0.0f);
+    float birthErr = 0.0f;
+    float maxDelta = 0.0f;
+    for (std::size_t i = 1; i < K; ++i) {
+        const int par = (pose.bones[i].parent >= 0 && std::size_t(pose.bones[i].parent) < i) ? pose.bones[i].parent : 0;
+        if (!found[i] || !found[std::size_t(par)]) continue;
+        const float* Rpar = &curR[std::size_t(par) * 9];
+        const float* Rch  = &curR[i * 9];
+        float* rel = &relNow[i * 9];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                rel[r*3+c] = Rpar[0*3+r]*Rch[0*3+c] + Rpar[1*3+r]*Rch[1*3+c] + Rpar[2*3+r]*Rch[2*3+c];
+        // Expected live relative rotation from victim snapshot: liveR_par^T * liveR_ch
+        const float* Lpar = pose.bones[std::size_t(par)].liveR;
+        const float* Lch  = pose.bones[i].liveR;
+        float expRel[9];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                expRel[r*3+c] = Lpar[0*3+r]*Lch[0*3+c] + Lpar[1*3+r]*Lch[1*3+c] + Lpar[2*3+r]*Lch[2*3+c];
+        const float bErr = ArticAngleDiffDeg(rel, expRel);
+        if (bErr > birthErr) birthErr = bErr;
+        if (birthCap && birthRelStored.size() == K * 9) {
+            const float dAng = ArticAngleDiffDeg(rel, &birthRelStored[i * 9]);
+            if (dAng > maxDelta) maxDelta = dAng;
+        }
+    }
+    bool sayBirth = false, sayDelta = false;
+    {
+        Guard lk(&g_csPlace);
+        auto it = g_placedLive.find(fid);
+        if (it != g_placedLive.end() && it->second.place == place) {
+            PlacedInfo& I = it->second;
+            if (!I.birthCaptured) {
+                I.birthCaptured = true;
+                I.birthErrDeg = birthErr;
+                I.birthRelR = std::move(relNow);
+                birthErrStored = birthErr;
+                sayBirth = true;
+            }
+            I.lastMaxDeltaDeg = maxDelta;
+            I.lastMaxDist = maxDist;
+            I.lastFinite = finiteAll;
+            if (logEvent && !I.articLogged && maxDelta >= 2.0f) {
+                I.articLogged = true;
+                sayDelta = true;
+            }
+        }
+    }
+    if (sayBirth)
+        Log("[ARTIC] 0x%08X birth: part=%d bones=%d joints=%d birth_err=%.2f deg max_dist=%.1f finite=%d",
+            fid, part, nB, nJ, double(birthErrStored), double(maxDist), finiteAll ? 1 : 0);
+    if (sayDelta && !logged)
+        Log("[ARTIC] 0x%08X physics: part=%d bones=%d joints=%d birth_err=%.2f deg max_delta=%.2f deg max_dist=%.1f finite=%d",
+            fid, part, nB, nJ, double(birthErrStored), double(maxDelta), double(maxDist), finiteAll ? 1 : 0);
+    if (outFinite) *outFinite = finiteAll;
+    if (outBirthErr) *outBirthErr = birthErrStored;
+    if (outMaxDelta) *outMaxDelta = maxDelta;
+    if (outMaxDist) *outMaxDist = maxDist;
+}
+
 static void ThrowWatchStep(double now)
 {
     if (!g_locksReady) return;
@@ -26730,19 +27777,30 @@ static void ThrowWatchStep(double now)
     for (int i = 0; i < n; ++i) {
         float w[3] = {0.0f, 0.0f, 0.0f};
         void* refr = LookupForm(cand[i].fid, fact::kFormType_REFR);
-        const void* loaded = nullptr; const void* d3 = nullptr;
-        if (!refr || !Peek(refr, fact::kREFR_loadedData, &loaded) || !loaded) continue;
+        const void* loaded = nullptr; const void* d3 = nullptr; const void* pcell = nullptr;
+        if (!refr || !Peek(refr, fact::kREFR_parentCell, &pcell) || !pcell) continue;
+        if (!Peek(refr, fact::kREFR_loadedData, &loaded) || !loaded) continue;
         if (!Peek(loaded, fact::kLoaded_data3D, &d3) || !d3) continue;
         if (!Peek(d3, fact::kAV_worldTranslate, &w)) continue;
+        bool needBirthSample = false;
+        {
+            Guard lk(&g_csPlace);
+            auto it = g_placedLive.find(cand[i].fid);
+            if (it == g_placedLive.end() || it->second.place != cand[i].place) continue;
+            PlacedInfo& I = it->second;
+            needBirthSample = I.articulated && !I.birthCaptured;
+            if (!I.throwRefSet) {
+                I.throwRef[0] = w[0]; I.throwRef[1] = w[1]; I.throwRef[2] = w[2];
+                I.throwRefSet = true;
+                if (!needBirthSample) continue;
+            }
+        }
+        if (needBirthSample)
+            SampleArticShardPose(cand[i].fid, d3, false);
         Guard lk(&g_csPlace);
         auto it = g_placedLive.find(cand[i].fid);
         if (it == g_placedLive.end() || it->second.place != cand[i].place) continue;
         PlacedInfo& I = it->second;
-        if (!I.throwRefSet) {
-            I.throwRef[0] = w[0]; I.throwRef[1] = w[1]; I.throwRef[2] = w[2];
-            I.throwRefSet = true;
-            continue;
-        }
         const float dx = w[0] - I.throwRef[0], dy = w[1] - I.throwRef[1];
         if (dx * dx + dy * dy < 4.0f) continue;
         if (ns < 64) said[ns++] = Said{ cand[i].fid, I.when, I.got3DAt, I.section, I.seq, true };
@@ -26762,6 +27820,123 @@ static void ThrowWatchStep(double now)
         else
             Log("[THROW] 0x%08X did not move sideways within 3 s of its 3D (wound %ld, %s)",
                 said[i].fid, said[i].seq, said[i].section ? "section" : "shard");
+    }
+}
+
+// ---- DRAWN WHERE IT IS -------------------------------------------------------
+//
+// A PIECE THE CAMERA HAS NOT YET SEEN KEEPS ITS NODES WHERE IT WAS PLACED. Measured in game with
+// a read-only probe of the Havok bodies: a piece thrown out of view kept its nodes, and so its
+// reference position, where it was cut while its bodies flew on. Once a piece had been in view,
+// its nodes followed its bodies, off screen too. Rests and wakes often brought old nodes up to
+// date, but not always: in first person 32 of 75 rests never seen did, and a sleeping body's old
+// nodes stayed old even in view, until the body woke.
+//
+// With kAlwaysDraw on the piece's root, 83 of 83 rests had the nodes on their bodies. So the bit
+// goes on the root of every piece of ours as its 3D arrives, and comes off again when the piece is
+// kDrawNewMs old. By then almost every piece is at rest, and a piece once in view was measured to
+// keep its nodes following its bodies afterwards (about 90% of awake frames off screen, as in view,
+// and every rest); whether the bit alone has the same lasting effect is not yet measured. A 3D
+// rebuilt inside the window is noted again with the first 3D's time
+// (PlacedNote3D), so the new root gets the bit too and loses it on time.
+//
+// THE RULES. The only writes are a locked OR and a locked AND of bit 11 on a root's flags.
+//  - Nothing at all while a load is in progress or after one failed (HandsOff, TearingDown): the
+//    engine is freeing the world then.
+//  - An entry carries the load epoch it was noted in, and one from another epoch is dropped without
+//    being read or written. RetireAcrossLoad empties g_drawNewIn with the rest of the placer's state.
+//  - Every write is made under g_csPlace, and only while g_placedLive still holds this placement of
+//    the FormID (a reused FormID is a new placement). An entry that fails that is dropped unwritten.
+//    The bit goes on only while the 3D event says the 3D is there.
+//  - A root is looked up for an entry not yet tried, each frame until one is found, and once more
+//    when the entry is old if this code set its bit. A frame in which it cannot be read changes
+//    nothing, and an entry goes only when it is old or dropped, so a listed piece whose bit is on
+//    costs a frame only its age test.
+//  - At the end the bit comes off only where this code set it, on the same root.
+//
+// FleshCore's frame task, the frame probe (FP 1), does the work, so FP 0 turns it off. SKSE runs
+// that task one run at a time, but not on the main thread: in testing it moved between several
+// threads. A frame with nothing listed costs a load and one interlocked compare-exchange.
+struct DrawNew { u32 fid; unsigned long long place; double at; const void* root; bool tried; bool set; long epoch; };
+static std::vector<DrawNew> g_drawNewIn;    // g_csPlace: new pieces, from the 3D event
+static std::vector<DrawNew> g_drawNew;      // the frame task only
+static volatile long g_drawNewN = 0;        // both lists' sizes, read without the lock
+
+// `at` is when the piece's 3D first arrived; the window ends kDrawNewMs after it.
+static void DrawNewNote(u32 fid, unsigned long long place, double at)
+{
+    if (g_drawNewIn.size() < 256) {
+        g_drawNewIn.push_back(DrawNew{ fid, place, at, nullptr, false, false,
+                                       InterlockedCompareExchange(&g_loadEpoch, 0, 0) });
+        InterlockedIncrement(&g_drawNewN);
+    }
+}
+
+static const void* DrawNewRoot(u32 fid)
+{
+    void* refr = LookupForm(fid, fact::kFormType_REFR);
+    const void* loaded = nullptr; const void* d3 = nullptr;
+    if (!refr || !Peek(refr, fact::kREFR_loadedData, &loaded) || !loaded) return nullptr;
+    if (!Peek(loaded, fact::kLoaded_data3D, &d3) || !d3 || !Writable(static_cast<const std::uint8_t*>(d3) + fact::kAV_flags, 4))
+        return nullptr;
+    return d3;
+}
+
+// May this entry write to its root now? Caller holds g_csPlace. 1 yes; 0 not yet (the 3D event
+// says its 3D is gone, so a root still readable is one being taken down); -1 never: another load
+// epoch, a load running or failed, or g_placedLive no longer holds this placement of the FormID.
+static int DrawNewMay(const DrawNew& D)
+{
+    if (D.epoch != InterlockedCompareExchange(&g_loadEpoch, 0, 0) || HandsOff() || TearingDown()) return -1;
+    const auto it = g_placedLive.find(D.fid);
+    if (it == g_placedLive.end() || it->second.place != D.place) return -1;
+    return it->second.has3D ? 1 : 0;
+}
+
+static void DrawNewStep(double now)
+{
+    if (!g_locksReady || InterlockedCompareExchange(&g_drawNewN, 0, 0) <= 0) return;
+    // A load in progress, or one that failed, is the engine freeing the world: touch nothing. What
+    // a load leaves listed is dropped by its epoch on the first frame after it.
+    if (HandsOff() || TearingDown()) return;
+    {
+        Guard lk(&g_csPlace);
+        for (DrawNew& D : g_drawNewIn) g_drawNew.push_back(D);
+        g_drawNewIn.clear();
+    }
+    const long epoch = InterlockedCompareExchange(&g_loadEpoch, 0, 0);
+    bool fresh = false;       // ForgetMemory before this frame's first engine read, if it makes one
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < g_drawNew.size(); ++i) {
+        DrawNew& D = g_drawNew[i];
+        bool drop = D.epoch != epoch;     // another timeline's: never read or written again
+        const bool old = now - D.at > kDrawNewMs;
+        if (!drop && (old ? D.set : !D.tried)) {
+            if (!fresh) { ForgetMemory(); fresh = true; }
+            const void* root = DrawNewRoot(D.fid);
+            if (root && (!old || root == D.root)) {
+                volatile LONG* flags = reinterpret_cast<volatile LONG*>(const_cast<std::uint8_t*>(
+                    static_cast<const std::uint8_t*>(root) + fact::kAV_flags));
+                Guard lk(&g_csPlace);
+                const int may = DrawNewMay(D);
+                if (may < 0 || (old && may == 0)) {
+                    drop = true;
+                } else if (old) {         // only where this code set it, on the same root
+                    InterlockedAnd(flags, ~LONG(fact::kAV_flagAlwaysDraw));
+                } else if (may > 0) {
+                    D.tried = true;
+                    D.root = root;
+                    D.set = (InterlockedOr(flags, LONG(fact::kAV_flagAlwaysDraw)) & LONG(fact::kAV_flagAlwaysDraw)) == 0;
+                }
+            }
+        }
+        if (drop || old) continue;        // gone: dropped, or old (and its bit, if this code set it, is off)
+        if (keep != i) g_drawNew[keep] = D;
+        ++keep;
+    }
+    if (keep != g_drawNew.size()) {
+        InterlockedExchangeAdd(&g_drawNewN, -long(g_drawNew.size() - keep));
+        g_drawNew.erase(g_drawNew.begin() + std::ptrdiff_t(keep), g_drawNew.end());
     }
 }
 
@@ -27800,6 +28975,8 @@ struct NiPoint3f { float x, y, z; };
 static const float kPlaceRollBase = 0.1234f;   // rad
 static const float kPlaceRollStep = 0.00001f;  // rad per unit of code
 static const float kPlacePitch    = 0.0777f;   // rad, the seal
+// The floor rule's two guards, kFloorHeadDown and kFloorPelvisBelow, are
+// defined above LoadConfig, whose launch summary prints them.
 
 // The probe of BSModelDB::Demand (facts.h). Held pointers are never deleted
 // here: the engine's refcount rules for a demanded model are unverified, so a
@@ -27873,7 +29050,6 @@ static void PlaceOne(PlaceJob& PJ, PlacePiece& P, void* victimRefr, const void* 
     if (P.slot < 0 || std::size_t(P.slot) >= g_cfg.poolLocals.size()) return;
     void* acti = LookupForm(g_prefix + g_cfg.poolLocals[std::size_t(P.slot)], fact::kFormType_ACTI);
     if (!acti) { Log("    [PLACE] pool record %d not found -- the script places it", P.slot); return; }
-    EvictModelIfUnused(P.rel.c_str());
     if (g_cfg.placePrime) PrimeModel(P.rel.c_str());
 
     const double c0 = NowMs();
@@ -27897,13 +29073,15 @@ static void PlaceOne(PlaceJob& PJ, PlacePiece& P, void* victimRefr, const void* 
     // WHERE IT GOES: FL_Watch.psc's arithmetic, number for number. Out along
     // the vector from their centre to the bone by SpawnClearance, up by
     // SpawnLift; no bone, no move (the script leaves such a piece where
-    // PlaceAtMe put it, and so does this).
+    // PlaceAtMe put it, and so does this). A jointed piece can take that
+    // vector from another bone (P.outward); the script has only the one.
     NiPoint3f pos = {0, 0, 0}, rot = {0, 0, 0};
     bool haveNode = false;
-    if (!P.anchor.empty() && P.anchor != "-" && victimRoot) {
+    const auto boneAt = [&](const std::string& name, float (&at)[3]) {
+        if (name.empty() || name == "-" || !victimRoot) return false;
         const void* node = nullptr;
         if (PJ.anchorsRoot != victimRoot) { PJ.anchors.clear(); PJ.anchorsRoot = victimRoot; }
-        auto cached = PJ.anchors.find(P.anchor);
+        auto cached = PJ.anchors.find(name);
         if (cached != PJ.anchors.end()) node = cached->second;
         else {
             // THEIR BONES ARE ALREADY KNOWN: the harvest kept every
@@ -27915,27 +29093,29 @@ static void PlaceOne(PlaceJob& PJ, PlacePiece& P, void* victimRefr, const void* 
                 Guard lk(&g_csBodies);
                 auto bi = g_bodies.find(u32(PJ.victim));
                 if (bi != g_bodies.end() && bi->second.root == victimRoot) {
-                    auto bn = bi->second.boneNode.find(P.anchor);
+                    auto bn = bi->second.boneNode.find(name);
                     if (bn != bi->second.boneNode.end() && Readable(bn->second, fact::kAV_worldTranslate + 12)) node = bn->second;
                 }
             }
-            if (!node) node = FindNode(victimRoot, P.anchor.c_str(), 0);
-            PJ.anchors[P.anchor] = node;
+            if (!node) node = FindNode(victimRoot, name.c_str(), 0);
+            PJ.anchors[name] = node;
         }
-        float w[3] = {0, 0, 0};
-        if (node && Peek(node, fact::kAV_worldTranslate, &w)) {
-            float vp[3] = {0, 0, 0};
-            Peek(victimRefr, fact::kREFR_pos, &vp);
-            const float ox = w[0] - vp[0], oy = w[1] - vp[1];
-            const float len = std::sqrt(ox * ox + oy * oy);
-            if (len > 0.001f) {
-                const float push = g_cfg.spawnClearance / len;
-                pos = { w[0] + ox * push, w[1] + oy * push, w[2] + g_cfg.spawnLift };
-            } else {
-                pos = { w[0], w[1], w[2] + g_cfg.spawnLift };
-            }
-            haveNode = true;
+        return node && Peek(node, fact::kAV_worldTranslate, &at);
+    };
+    float w[3] = {0, 0, 0}, out[3] = {0, 0, 0};
+    float vp[3] = {0, 0, 0};
+    const bool haveVp = Peek(victimRefr, fact::kREFR_pos, &vp);
+    if (boneAt(P.anchor, w)) {
+        if (!boneAt(P.outward, out)) std::memcpy(out, w, sizeof(out));
+        const float ox = out[0] - vp[0], oy = out[1] - vp[1];
+        const float len = std::sqrt(ox * ox + oy * oy);
+        if (len > 0.001f) {
+            const float push = g_cfg.spawnClearance / len;
+            pos = { w[0] + ox * push, w[1] + oy * push, w[2] + g_cfg.spawnLift };
+        } else {
+            pos = { w[0], w[1], w[2] + g_cfg.spawnLift };
         }
+        haveNode = true;
     }
     // THE ROLL IS THE MESSAGE (see the block comment), AND THE PITCH IS THE
     // SEAL: a second fixed angle no actor stands at, required alongside the
@@ -27949,6 +29129,69 @@ static void PlaceOne(PlaceJob& PJ, PlacePiece& P, void* victimRefr, const void* 
         // No node to put it at: it stays where PlaceAtMe put it, at them, but
         // it still needs its roll, so it is moved to where it already is.
         Peek(refr, fact::kREFR_pos, &pos);
+    }
+    // THE FLOOR RULE (E column 8). Nothing above looks at the floor: the
+    // piece's origin goes at their bone, and the piece reaches below that
+    // origin as far as its collision does -- a jointed leg 37 to 86 units. A
+    // victim cut soon after a Restore was measured standing 65 to 75 units
+    // low with their root still on the floor, so every piece anchored at their
+    // calves or feet starts under it, and one wholly under it falls out of the
+    // world. So the piece is raised until its lowest collision point, under the
+    // tilt it is about to be given (the code's pitch and roll, bounded for any
+    // yaw), is SpawnLift above the floor. The floor is their root's height --
+    // or their pelvis's or head's when either is lower, because nobody's
+    // pelvis or head lies below the floor they are on (a sunk victim's pelvis
+    // was measured 3.5 below to 7.3 above their root). A body whose head is
+    // well below their pelvis, or whose pelvis is well below their root, is
+    // not standing on the floor their root names, so such a piece is left
+    // where the arithmetic above puts it; the pelvis test also covers a root
+    // that has jumped (one read 100 units high 0.07 s after a revive). A piece
+    // is only ever raised, never by more than the column, and never moved
+    // sideways; the rotation, and so the code the script decodes, is
+    // untouched.
+    char floorNote[320] = "";
+    if (g_cfg.floorMax > 0.0f) {
+        static const std::string kPelvis = "NPC Pelvis [Pelv]", kHead = "NPC Head [Head]";
+        float pel[3] = {0, 0, 0}, head[3] = {0, 0, 0};
+        const bool havePel = boneAt(kPelvis, pel);
+        const bool haveHead = boneAt(kHead, head);
+        // The three heights the tests below read, in every note ("none" when
+        // one could not be read), so the log shows which test decided.
+        char zRoot[48] = "none", zPel[48] = "none", zHead[48] = "none", trunk[200] = "";
+        if (haveVp)   std::snprintf(zRoot, sizeof(zRoot), "%.1f", vp[2]);
+        if (havePel)  std::snprintf(zPel, sizeof(zPel), "%.1f", pel[2]);
+        if (haveHead) std::snprintf(zHead, sizeof(zHead), "%.1f", head[2]);
+        std::snprintf(trunk, sizeof(trunk), "root %s, pelvis %s, head %s", zRoot, zPel, zHead);
+        if (P.hullZH.size() < 2) {
+            std::snprintf(floorNote, sizeof(floorNote), "; floor rule not used: no collision corners (%s)", trunk);
+        } else if (!haveVp) {
+            std::snprintf(floorNote, sizeof(floorNote), "; floor rule not used: their position is unreadable (%s)",
+                          trunk);
+        } else if (havePel && haveHead && head[2] < pel[2] - kFloorHeadDown) {
+            std::snprintf(floorNote, sizeof(floorNote), "; floor rule not used: head more than %.0f below pelvis (%s)",
+                          kFloorHeadDown, trunk);
+        } else if (havePel && pel[2] < vp[2] - kFloorPelvisBelow) {
+            std::snprintf(floorNote, sizeof(floorNote), "; floor rule not used: pelvis more than %.0f below root (%s)",
+                          kFloorPelvisBelow, trunk);
+        } else {
+            float base = vp[2];
+            const char* from = "root";
+            if (havePel && pel[2] < base)   { base = pel[2];  from = "pelvis"; }
+            if (haveHead && head[2] < base) { base = head[2]; from = "head"; }
+            // Lowest point under the tilt: each corner's z falls by at most
+            // sin(tilt) times its distance from the vertical, whatever the yaw.
+            const float ct = std::cos(rot.x) * std::cos(rot.y);
+            const float st = std::sqrt(std::max(0.0f, 1.0f - ct * ct));
+            float low = 1e30f;
+            for (std::size_t i = 0; i + 1 < P.hullZH.size(); i += 2)
+                low = std::min(low, ct * P.hullZH[i] - st * P.hullZH[i + 1]);
+            const float reach = P.hullRadius - low;
+            const float want = base + std::max(0.0f, g_cfg.spawnLift) + reach - pos.z;
+            const float raise = want > 0.0f ? std::min(want, g_cfg.floorMax) : 0.0f;
+            pos.z += raise;
+            std::snprintf(floorNote, sizeof(floorNote), "; floor %s %.1f (%s), reach %.1f, raised %.1f%s",
+                          from, base, trunk, reach, raise, want > g_cfg.floorMax ? " (CAPPED)" : "");
+        }
     }
     void* cell = nullptr;
     Peek(refr, fact::kREFR_parentCell, &cell);
@@ -27972,7 +29215,7 @@ static void PlaceOne(PlaceJob& PJ, PlacePiece& P, void* victimRefr, const void* 
         " angles (%.5f %.5f %.5f)%s",
         fid, haveNode ? P.anchor.c_str() : "<no node: left at them>", pos.x, pos.y, pos.z,
         rot.y, code, P.section ? ", section" : ", shard", PJ.kick, PJ.mark, cell, ws,
-        invalidHandle, m1 - m0, after[0], after[1], after[2], aang[0], aang[1], aang[2], "");
+        invalidHandle, m1 - m0, after[0], after[1], after[2], aang[0], aang[1], aang[2], floorNote);
     P.refID = fid;
     // U9 for the colour read-back (S column 3 only), before the entry below
     // exists, so before any colour ask for this piece can; no lock is held.
@@ -28003,7 +29246,8 @@ static void PlaceRunBody(void*)
     static bool s_shardThisFrame   = false;
     static bool s_sectThisFrame    = false;
     {
-        const long f = PlacerFramesKnown() ? long(g_frameHead) : -1;
+        const long pc = windiag::PresentCount();
+        const long f = PlacerFramesKnown() ? ((pc > 0) ? pc : long(g_frameHead)) : -1;
         if (f < 0 || f != s_placeFrame) {
             s_placeFrame = f;
             s_placedThisFrame = 0;
@@ -28060,7 +29304,10 @@ static void PlaceRunBody(void*)
                 cur = PJ->pieces[idx];
             }
             const bool isSect = cur.section;
+            const int cost = (victimRefr && isSect) ? 2 : 1;
             if (victimRefr && ((isSect && framePlacedShard) || (!isSect && framePlacedSection)))
+                break;
+            if (s_placedThisFrame > 0 && s_placedThisFrame + cost > g_cfg.placePerFrame)
                 break;
             if (victimRefr) {
                 PlaceOne(*PJ, cur, victimRefr, root);
@@ -28083,19 +29330,24 @@ static void PlaceRunBody(void*)
             }
             ++PJ->next;
             ++placedNow;
-            ++s_placedThisFrame;
+            s_placedThisFrame += cost;
         }
         bool more = false, waiting = false;
         {
             Guard lk(&g_csPlace);
             more    = PJ->next < PJ->pieces.size() && PJ->next < PJ->engineCount;
             waiting = !more && !PJ->forgeDone;
-            // WAITING ON THE FORGE: go idle. StreamPiece / StreamDone post the
-            // placer again under this same lock, so nothing is missed and this
-            // task never re-posts itself to spin while the forge is writing.
-            if (waiting) InterlockedExchange(&g_placeInFlight, 0);
+            // WAITING ON THE FORGE: if this frame's placement budget is already
+            // spent (and the frame probe is running), hand off to the next frame
+            // immediately so StreamPiece/StreamDone cannot re-enter this frame.
+            // Otherwise go idle so StreamPiece/StreamDone wake the placer.
+            if (waiting && !(s_placedThisFrame >= g_cfg.placePerFrame && PlacerFramesKnown()))
+                InterlockedExchange(&g_placeInFlight, 0);
         }
-        if (waiting) return;
+        if (waiting) {
+            if (s_placedThisFrame >= g_cfg.placePerFrame && PlacerFramesKnown()) PlaceLater();
+            return;
+        }
         if (more) {
             // More next frame; this frame has done its share.
             PlaceLater();
@@ -28165,7 +29417,9 @@ static void RetireAcrossLoad(const char* why)
         // as every block below takes its own.
         Guard lk(&g_csBodies);
         parked = int(g_pendingWounds.size());
+        for (const PendingWound& P : g_pendingWounds) EmitPendingDropped(P, 2, "load retired");
         g_pendingWounds.clear();
+        ClearAllBodyMirrors();
         RaceGateForget();                // the race gate's verdicts are per load
     }
     {
@@ -28194,6 +29448,8 @@ static void RetireAcrossLoad(const char* why)
         wounds = int(g_placeQ.size());
         g_placeQ.clear();
         g_placedLive.clear();            // the pieces belong to the timeline being left
+        InterlockedExchangeAdd(&g_drawNewN, -long(g_drawNewIn.size()));   // and so do their draw notes
+        g_drawNewIn.clear();             // (the frame task drops its own list's by their epoch)
         g_throwWatch.clear();
         InterlockedExchange(&g_throwWatchN, 0);
         TintForgetAllLocked();           // and so do their colour asks and material notes
@@ -31472,6 +32728,9 @@ enum {
     kNF_GetFodderOverkillPct,
     kNF_SetFodderOverkillPct,
     kNF_SetOverkillBonusPct,
+    kNF_GetPlacedShards,
+    kNF_GetShardPoseTelemetry,
+    kNF_NotifyShardConsumed,
 };
 
 static void* g_nativeNfVtbl[23] = {};
@@ -31537,12 +32796,19 @@ static bool ReadIntArg(const void* frame, u32 idx, std::int32_t& out)
 static bool CopyActorMirrorSnap(u32 fid, ActorMirrorSnap& out)
 {
     if (!fid || !g_mirrorLockReady) return false;
+    const void* refr = HandsOff() ? nullptr : LookupForm(fid, fact::kFormType_ACHR);
+    const u32 curRace = refr ? ActorRaceId(fid) : 0;
+    const bool refused = !refr || RaceGateRefuses(fid);
     bool found = false;
     EnterCriticalSection(&g_csMirror);
     auto it = g_actorMirror.find(fid);
     if (it != g_actorMirror.end()) {
-        out = it->second;
-        found = true;
+        if (refused || (it->second.race && curRace && curRace != it->second.race)) {
+            g_actorMirror.erase(it);
+        } else {
+            out = it->second;
+            found = true;
+        }
     }
     LeaveCriticalSection(&g_csMirror);
     return found;
@@ -31713,8 +32979,10 @@ static bool NfMarshallAndDispatch(const NativeFn* self, void*, void*, u32, Papyr
         case kNF_HasSkullFill: {
             std::int32_t rawFid = 0;
             ActorMirrorSnap snap{};
-            const bool ok = ReadIntArg(frame, 0, rawFid) && CopyActorMirrorSnap(u32(rawFid), snap) &&
-                            snap.hasBody && !snap.beastNoSkull && ((snap.partsBorn & (1u << unsigned(flesh::Part::Head))) != 0);
+            const bool ok = ReadIntArg(frame, 0, rawFid) && !RaceGateRefuses(u32(rawFid)) &&
+                            CopyActorMirrorSnap(u32(rawFid), snap) &&
+                            snap.hasBody && !snap.beastNoSkull && !snap.beast &&
+                            ((snap.partsBorn & (1u << unsigned(flesh::Part::Head))) != 0);
             SetVarBool(retVal, ok);
             return true;
         }
@@ -31771,6 +33039,77 @@ static bool NfMarshallAndDispatch(const NativeFn* self, void*, void*, u32, Papyr
                 if (pct < 0) pct = 0;
                 else if (pct > 100) pct = 100;
                 g_cfg.fodderOverkillBonusPct = int(pct);
+            }
+            SetVarNone(retVal);
+            return true;
+        }
+        case kNF_GetPlacedShards: {
+            std::int32_t rawVictim = 0;
+            ReadIntArg(frame, 0, rawVictim);
+            const u32 wantVictim = u32(rawVictim);
+            std::string out;
+            if (g_locksReady) {
+                Guard lk(&g_csPlace);
+                const double now = NowMs();
+                const double keepMs = double(g_cfg.sectionLifeS + 60) * 1000.0;
+                for (const auto& kv : g_placedLive) {
+                    if (now - kv.second.when > keepMs) continue;
+                    if (!kv.second.has3D) continue;
+                    if (wantVictim && u32(kv.second.victim) != wantVictim) continue;
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%s%d", out.empty() ? "" : ",", int(std::int32_t(kv.first)));
+                    out += buf;
+                }
+            }
+            SetVarString(retVal, out);
+            return true;
+        }
+        case kNF_GetShardPoseTelemetry: {
+            std::int32_t rawShard = 0;
+            std::string out = "ok=0";
+            if (ReadIntArg(frame, 0, rawShard) && rawShard != 0 && g_locksReady) {
+                const u32 sfid = u32(rawShard);
+                ForgetMemory();
+                const void* d3 = nullptr;
+                bool has3d = false;
+                if (void* refr = LookupForm(sfid, fact::kFormType_REFR)) {
+                    const void* pcell = nullptr; const void* loaded = nullptr;
+                    if (Peek(refr, fact::kREFR_parentCell, &pcell) && pcell &&
+                        Peek(refr, fact::kREFR_loadedData, &loaded) && loaded &&
+                        Peek(loaded, fact::kLoaded_data3D, &d3) && d3) {
+                        has3d = true;
+                    }
+                }
+                bool ok = false, artic = false, finite = true;
+                int bones = 0, joints = 0, part = 0;
+                float birthErr = 0.0f, maxDelta = 0.0f, maxDist = 0.0f;
+                SampleArticShardPose(sfid, d3, true, &ok, &artic, &bones, &joints, &finite,
+                                     &birthErr, &maxDelta, &maxDist, &part);
+                if (ok) {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf),
+                        "ok=1|artic=%d|bones=%d|joints=%d|has3d=%d|finite=%d|birth_err=%.2f|max_delta=%.2f|max_dist=%.2f|part=%d",
+                        artic ? 1 : 0, bones, joints, has3d ? 1 : 0, finite ? 1 : 0,
+                        double(birthErr), double(maxDelta), double(maxDist), part);
+                    out = buf;
+                }
+            }
+            SetVarString(retVal, out);
+            return true;
+        }
+        case kNF_NotifyShardConsumed: {
+            std::int32_t rawShard = 0;
+            if (ReadIntArg(frame, 0, rawShard) && rawShard != 0 && g_locksReady) {
+                const u32 sfid = u32(rawShard);
+                Guard lk(&g_csPlace);
+                g_placedLive.erase(sfid);
+                for (std::size_t i = 0; i < g_throwWatch.size(); ) {
+                    if (g_throwWatch[i].fid == sfid)
+                        g_throwWatch.erase(g_throwWatch.begin() + std::ptrdiff_t(i));
+                    else
+                        ++i;
+                }
+                InterlockedExchange(&g_throwWatchN, long(g_throwWatch.size()));
             }
             SetVarNone(retVal);
             return true;
@@ -31848,7 +33187,10 @@ static bool RegisterPapyrusNatives(void* vm)
     BindNative(vm, "GetFodderOverkillPct",  3u, kNF_GetFodderOverkillPct);
     BindNative(vm, "SetFodderOverkillPct",  0u, kNF_SetFodderOverkillPct,  "aiPct");
     BindNative(vm, "SetOverkillBonusPct",   0u, kNF_SetOverkillBonusPct,   "aiPct");
-    Log("[PAPYRUS] bound 25 tasklet-safe native functions on FL_Native");
+    BindNative(vm, "GetPlacedShards",       2u, kNF_GetPlacedShards,       "aiVictimFid");
+    BindNative(vm, "GetShardPoseTelemetry", 2u, kNF_GetShardPoseTelemetry, "aiShardFid");
+    BindNative(vm, "NotifyShardConsumed",   0u, kNF_NotifyShardConsumed,   "aiShardFid");
+    Log("[PAPYRUS] bound 28 tasklet-safe native functions on FL_Native");
     return true;
 }
 

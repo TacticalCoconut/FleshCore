@@ -152,7 +152,7 @@ Bool moaned = false
 ; survives both). So a switch that means "on" must be spelled so that FALSE
 ; is on: preDressOff = false is that switch. Every other variable added alongside it
 ; means what a zero means and was unaffected.
-Bool preDressOff = true      ; flip to TRUE to switch the pre-dress and load-time head learn off
+Bool preDressOff = false      ; flip to TRUE to switch the pre-dress and load-time head learn off
 
 ; ---- THE PANEL HOTKEY ------------------------------------------
 ;
@@ -878,11 +878,19 @@ Function SeatHead(Actor a)
     TrySeatHead(a)
 EndFunction
 
-Bool Function TrySeatHead(Actor a)
+Int Function TrySeatHeadStatus(Actor a)
     {PUT THE HEAD FILL ON THEM, AND TAKE OFF THE RETIRED ONE.
-     Returns true if head fill is seated or already worn; false if blocked (beast, NGD, slot 47).}
-    If !a || !headFill
-        Return true
+     Returns 1 if head fill is seated, already worn, or not needed/unavailable;
+     0 if slot 47 is temporarily occupied by another item;
+     -1 if permanently ineligible (beast race or NGD decapitated).}
+    If !a
+        Return 1
+    EndIf
+    If !headFill
+        LearnHeadFromConfig()
+    EndIf
+    If !headFill
+        Return 1
     EndIf
     If IsBeast(a)
         Armor beastOld = RetiredHead()
@@ -892,24 +900,26 @@ Bool Function TrySeatHead(Actor a)
         If a.IsEquipped(headFill)
             a.UnequipItem(headFill, false, true)
         EndIf
-        Return false
+        Return -1
     EndIf
     If Game.IsPluginInstalled("Next-Gen Decapitations.esp") && NGDecapitations.IsDecapitated(a)
-        Return false
+        Return -1
     EndIf
     Armor oldHead = RetiredHead()
     Bool stillOld = oldHead && oldHead != headFill && a.IsEquipped(oldHead)
     If a.IsEquipped(headFill) && !stillOld
-        Return true
+        StorageUtil.UnsetFormValue(a, "FC_LastSlot47")
+        Return 1
     EndIf
     Form worn = a.GetWornForm(headFill.GetSlotMask())
     If worn && worn != (headFill as Form)
-        If beats % 400 == 0
+        If StorageUtil.GetFormValue(a, "FC_LastSlot47") != worn
+            StorageUtil.SetFormValue(a, "FC_LastSlot47", worn)
             MiscUtil.WriteToFile("Data/SKSE/Plugins/FleshCore.slot.txt", \
                 Utility.GetCurrentRealTime() + " " + a + " slot held by " + worn + "\n", \
                 true, false)
         EndIf
-        Return false
+        Return 0
     EndIf
     If stillOld
         a.UnequipItem(oldHead, false, true)
@@ -920,7 +930,14 @@ Bool Function TrySeatHead(Actor a)
     If !a.IsEquipped(headFill)
         a.EquipItem(headFill, false, true)
     EndIf
-    Return true
+    StorageUtil.UnsetFormValue(a, "FC_LastSlot47")
+    Return 1
+EndFunction
+
+Bool Function TrySeatHead(Actor a)
+    {PUT THE HEAD FILL ON THEM, AND TAKE OFF THE RETIRED ONE.
+     Returns true if head fill is seated or already worn; false if blocked (beast, NGD, slot 47).}
+    Return TrySeatHeadStatus(a) > 0
 EndFunction
 
 ; THE ONE LOAD THIS USED TO MISS. The docstring below says the DLL's
@@ -1071,7 +1088,7 @@ Function CheckLoad()
     ; first mailbox, as before.
     announceDressing = false
     preDressOff = false
-    If !skipFirstWindow
+    If !headFill
         LearnHeadFromConfig()
     EndIf
     ; DELIBERATELY OUTSIDE THAT GATE. The head learn sits out a new game
@@ -1153,15 +1170,24 @@ Function CheckLoad()
         Int lf = 0
         While lf < lifter.Length
             lifter[lf] = None
+            If liftAt && lf < liftAt.Length
+                liftAt[lf] = 0.0
+            EndIf
             lf += 1
         EndWhile
     EndIf
     If hRef
-        Int hr = 0
-        While hr < hRef.Length
-            hRef[hr] = None
-            hr += 1
-        EndWhile
+        If hRef.Length != 64 || !hWhen || hWhen.Length != 64
+            hRef = new ObjectReference[64]
+            hWhen = new Float[64]
+            hCursor = 0
+        Else
+            Int hr = 0
+            While hr < hRef.Length
+                hRef[hr] = None
+                hr += 1
+            EndWhile
+        EndIf
     EndIf
     ; FIFTY PASSES AT A FIFTH OF A SECOND IS TEN SECONDS, and the window exists
     ; because PostLoadGame -- which is what stamps the counter -- is not a
@@ -1315,7 +1341,12 @@ Function Drain()
         Return
     EndIf
     Int guard = 0
+    Int totalPieces = 0
     While guard < 8
+        If guard >= 1 && totalPieces >= 8
+            _draining = false
+            Return
+        EndIf
         String out = FL_Native.PopWoundBatch()
         If out == ""
             _draining = false
@@ -1324,6 +1355,10 @@ Function Drain()
         _draining = true
         nextWound += 1
         guard += 1
+        Int sep = StringUtil.Find(out, "|")
+        If sep > 0
+            totalPieces += StringUtil.SubString(out, 0, sep) as Int
+        EndIf
         PlaceLine(out)
         _draining = false
     EndWhile
@@ -1370,15 +1405,37 @@ Function RelayEvent(String line)
         StorageUtil.UnsetStringValue(sender, "FC_SNPlaceSynth")
         NotifySkyrimNetWound(sender as Actor, payload)
     ElseIf name == "FL_Restored" && sender
+        String restPart = FL_Api.Field(payload, 0)
+        Bool fullRestore = (restPart == "" || restPart == "all" || restPart == "resurrect")
+        Bool headRestore = fullRestore || StringUtil.Find("," + restPart + ",", ",head,") >= 0
         StorageUtil.UnsetStringValue(sender, "FC_state")
-        StorageUtil.UnsetIntValue(sender, "FC_SNLostMask")
+        If fullRestore
+            StorageUtil.UnsetIntValue(sender, "FC_SNLostMask")
+        ElseIf headRestore
+            Int oldMask = StorageUtil.GetIntValue(sender, "FC_SNLostMask", 0)
+            Int newMask = Math.LogicalAnd(oldMask, Math.LogicalNot(2))
+            If newMask != 0
+                StorageUtil.SetIntValue(sender, "FC_SNLostMask", newMask)
+            Else
+                StorageUtil.UnsetIntValue(sender, "FC_SNLostMask")
+            EndIf
+        EndIf
         StorageUtil.UnsetIntValue(sender, "FC_CorpseDress")
         ClearSeverWatchFor(sender)
         ; FEC marks the dead, so only the dead, the down and the resurrected are
         ; cleaned. CleanFEC resets their 3D, and a Restore must not do that to
         ; someone still on their feet (a living player moved away by another mod).
         Actor ra = sender as Actor
-        If ra && (FL_Api.Field(payload, 0) == "resurrect" || ra.IsDead() || ra.IsBleedingOut() || ra.IsUnconscious())
+        If ra && headRestore && StorageUtil.GetIntValue(ra, "FC_SNHeadMute", 0) != 0
+            StorageUtil.UnsetIntValue(ra, "FC_SNHeadMute")
+            If Game.IsPluginInstalled("SkyrimNet.esp")
+                Faction snBl = Game.GetFormFromFile(0x0012DB, "SkyrimNet.esp") as Faction
+                If snBl && ra.IsInFaction(snBl)
+                    ra.RemoveFromFaction(snBl)
+                EndIf
+            EndIf
+        EndIf
+        If ra && (restPart == "resurrect" || ra.IsDead() || ra.IsBleedingOut() || ra.IsUnconscious())
             CleanFEC(ra)
         EndIf
         ; DecalCore's skin coat comes off everyone restored, standing or not;
@@ -1428,7 +1485,7 @@ Function NotifySkyrimNetWound(Actor vic, String payload)
     ; (field 0 "place") carries the place line's flags, where bit 10 is the blast.
     Bool isBlast = (wForm == "detonate") || (FL_Api.Field(payload, 0) == "place" && flags / 1024 % 2 == 1)
     Bool headLost = (flags / 4096 % 2 == 1)
-    Bool trunkLost = Math.LogicalAnd(newLostMask, 12) != 0
+    Bool trunkLost = Math.LogicalAnd(Math.LogicalOr(lostMask, prevLostMask), 12) != 0
     Bool lArmLost = Math.LogicalAnd(newLostMask, 112) != 0
     Bool rArmLost = Math.LogicalAnd(newLostMask, 896) != 0
     Bool lLegLost = Math.LogicalAnd(newLostMask, 7168) != 0
@@ -1445,6 +1502,14 @@ Function NotifySkyrimNetWound(Actor vic, String payload)
         curSev = 3
     ElseIf cellsTaken >= 25
         curSev = 2
+    EndIf
+    Bool headless = headLost || Math.LogicalAnd(lostMask, 2) != 0 || Math.LogicalAnd(prevLostMask, 2) != 0 || StorageUtil.GetIntValue(vic, "FC_SNHeadMute", 0) != 0
+    If headless && vic != Game.GetPlayer()
+        Faction snBl = Game.GetFormFromFile(0x0012DB, "SkyrimNet.esp") as Faction
+        If snBl && !vic.IsInFaction(snBl)
+            vic.SetFactionRank(snBl, 0)
+        EndIf
+        StorageUtil.SetIntValue(vic, "FC_SNHeadMute", 1)
     EndIf
     ; Another system tells this wound in its own words (FC_SNQuietUntil /
     ; FC_SNQuietSev, see SkyrimNetQuiet). The lost mask above is kept current.
@@ -1533,17 +1598,36 @@ Function NotifySkyrimNetWound(Actor vic, String payload)
     EndIf
     ; ONE ROW PER WOUND. The narration goes when it can go out (onlookers react
     ; at once); otherwise the typed event goes. Never both.
+    Bool noSpeaker = headless || vic.IsDead() || isBlast || trunkLost || (!noKill && (flags % 2 == 1))
+    Float winAt = StorageUtil.GetFloatValue(vic, "FC_SNActWinAt", -9999.0)
+    Int winCnt = StorageUtil.GetIntValue(vic, "FC_SNActWinCnt", 0)
+    If winAt > now || (now - winAt) >= 60.0
+        winCnt = 0
+    EndIf
+    Bool speechCapped = (vic != Game.GetPlayer()) && (winCnt >= 2)
+    Actor speaker = vic
+    If noSpeaker || speechCapped
+        speaker = None
+    EndIf
     Bool told = false
-    If curSev >= 2 && StorageUtil.GetIntValue(None, "FC_SkyrimNetDirect", 1) != 0
-        Float lastGlobal = StorageUtil.GetFloatValue(None, "FC_SNGlobalDirectAt", 0.0)
-        If lastGlobal > now || (now - lastGlobal) >= 4.0
+    If !speechCapped && curSev >= 2 && StorageUtil.GetIntValue(None, "FC_SkyrimNetDirect", 1) != 0
+        Float lastGlobal = StorageUtil.GetFloatValue(None, "FC_SNGlobalDirectAt", -9999.0)
+        If lastGlobal > now || (now - lastGlobal) >= 8.0
             StorageUtil.SetFloatValue(None, "FC_SNGlobalDirectAt", now)
-            SkyrimNetApi.DirectNarration(msg, vic, None)
+            SkyrimNetApi.DirectNarration(msg, speaker, None)
+            If speaker != None && speaker != Game.GetPlayer()
+                If winAt > now || (now - winAt) >= 60.0
+                    StorageUtil.SetFloatValue(speaker, "FC_SNActWinAt", now)
+                    StorageUtil.SetIntValue(speaker, "FC_SNActWinCnt", 1)
+                Else
+                    StorageUtil.SetIntValue(speaker, "FC_SNActWinCnt", winCnt + 1)
+                EndIf
+            EndIf
             told = true
         EndIf
     EndIf
     If !told
-        SkyrimNetApi.RegisterEvent(evType, msg, vic, None)
+        SkyrimNetApi.RegisterEvent(evType, msg, speaker, None)
     EndIf
 EndFunction
 
@@ -1984,8 +2068,11 @@ Function PlaceLine(String out)
             refId = part[6 + stride * k] as Int
         EndIf
         Bool isSection = (k >= n - severed)
-        Form base = Pool.GetAt(slot % size)
-        If base
+        Form base = None
+        If refId == 0 || ProbeVerbose
+            base = Pool.GetAt(slot % size)
+        EndIf
+        If refId != 0 || base
             ; PERSISTENT WHILE IT LIVES. A reference created without this is a
             ; TEMPORARY one, and the engine is entitled to reclaim a temporary
             ; reference it does not consider worth keeping -- which matches
@@ -2097,9 +2184,10 @@ Function PlaceLine(String out)
                 ; competes for the VM's per-frame budget -- see the note at
                 ; the top of PlaceLine -- so a call frame per piece is a real
                 ; cost for no benefit. Remember() is kept for other callers.
-                If !hRef
-                    hRef = new ObjectReference[32]
-                    hWhen = new Float[32]
+                If !hRef || !hWhen || hRef.Length != 64 || hWhen.Length != 64
+                    hRef = new ObjectReference[64]
+                    hWhen = new Float[64]
+                    hCursor = 0
                 EndIf
                 hRef[hCursor] = piece
                 ; t0, not a fresh reading. Every piece of one wound is placed
@@ -2108,7 +2196,7 @@ Function PlaceLine(String out)
                 ; clock call per piece buys nothing and costs a native.
                 hWhen[hCursor] = t0
                 hCursor += 1
-                If hCursor >= 32
+                If hCursor >= 64
                     hCursor = 0
                 EndIf
                 ; A SEVERED SECTION IS NOT DEBRIS. It is a piece of a person:
@@ -2343,13 +2431,18 @@ Function Dismember(Actor vic)
     vic.SetVehicle(None)
     vic.SetRestrained(false)
     vic.SetDontMove(false)
-    vic.ForceAddRagdollToWorld()
-    If pusher && pusher != vic
-        pusher.PushActorAway(vic, 1.0)
+    Cell vpc = vic.GetParentCell()
+    If !vic.IsDisabled() && !vic.IsDeleted() && vic.Is3DLoaded() && vpc && vpc.IsAttached()
+        vic.ForceAddRagdollToWorld()
+        If pusher && pusher != vic
+            pusher.PushActorAway(vic, 1.0)
+        Else
+            vic.ApplyHavokImpulse(0.0, 0.0, 1.0, 6.0)
+        EndIf
+        Debug.Trace("[FleshCore] " + vic + " was severed -- killed and ragdolled")
     Else
-        vic.ApplyHavokImpulse(0.0, 0.0, 1.0, 6.0)
+        Debug.Trace("[FleshCore] " + vic + " was severed -- killed (skipped ragdoll: 3D/cell unloaded)")
     EndIf
-    Debug.Trace("[FleshCore] " + vic + " was severed -- killed and ragdolled")
 EndFunction
 
 Int Function Watching()
@@ -2367,7 +2460,7 @@ Int Function Watching()
     Int held = 0
     Int live = 0
     Int i = 0
-    While i < 32
+    While i < hRef.Length
         If hRef[i]
             held += 1
             If hRef[i].Is3DLoaded()
@@ -2381,30 +2474,53 @@ EndFunction
 
 ObjectReference[] Function LiveShards()
     {The pieces in the ring that are non-null and have 3D.
-     The ring wraps at 32 and nothing removes a deleted piece from it,
-     so the filter is the contract. FL_Api.PlacedShards reads this.}
-    ObjectReference[] out = new ObjectReference[32]
-    Int n = 0
+     Pure Papyrus compacting to tight bucket size (no external native deps).}
+    ObjectReference[] empty
     If !hRef
-        Return out
+        Return empty
     EndIf
+    ObjectReference[] tmp = new ObjectReference[64]
+    Int n = 0
     Int i = 0
-    While i < 32
-        If hRef[i] && hRef[i].Is3DLoaded()
-            out[n] = hRef[i]
+    While i < hRef.Length && n < 64
+        ObjectReference r = hRef[i]
+        If r && r.Is3DLoaded()
+            tmp[n] = r
             n += 1
         EndIf
         i += 1
+    EndWhile
+    If n == 0
+        Return empty
+    EndIf
+    If n == 64
+        Return tmp
+    EndIf
+    ObjectReference[] out
+    If n <= 4
+        out = new ObjectReference[4]
+    ElseIf n <= 16
+        out = new ObjectReference[16]
+    ElseIf n <= 32
+        out = new ObjectReference[32]
+    Else
+        out = new ObjectReference[64]
+    EndIf
+    Int j = 0
+    While j < n
+        out[j] = tmp[j]
+        j += 1
     EndWhile
     Return out
 EndFunction
 
 Function Remember(ObjectReference piece)
-    If !hRef
-        hRef = new ObjectReference[32]
-        hWhen = new Float[32]
+    If !hRef || !hWhen || hRef.Length != 64 || hWhen.Length != 64
+        hRef = new ObjectReference[64]
+        hWhen = new Float[64]
+        hCursor = 0
     EndIf
-    ; A CURSOR, NOT A SCAN. This used to walk all thirty-two slots twice over
+    ; A CURSOR, NOT A SCAN. This used to walk all slots twice over
     ; -- once for the first empty one, once for the oldest -- per piece placed,
     ; inside the loop that is the entire spawn delay. It is a ring buffer
     ; written in time order, so the slot after the last one written IS both the
@@ -2412,7 +2528,7 @@ Function Remember(ObjectReference piece)
     ; the scan gave, for two operations instead of two hundred.
     Int slot = hCursor
     hCursor += 1
-    If hCursor >= 32
+    If hCursor >= 64
         hCursor = 0
     EndIf
     hRef[slot] = piece
@@ -2452,7 +2568,7 @@ Function Heal()
     EndIf
     Float now = Utility.GetCurrentRealTime()
     Int i = 0
-    While i < 32
+    While i < hRef.Length
         ObjectReference piece = hRef[i]
         If piece
             If piece.Is3DLoaded()
@@ -2737,7 +2853,16 @@ Function DressRequested(Bool abUrgent = false)
                 If ngd && NGDecapitations.IsHead(a)
                     a.SendModEvent("FC_DressDone", "", 1.0)
                 ElseIf a.IsDead()
-                    dead = JoinId(dead, pair[0])
+                    Int cDress = StorageUtil.GetIntValue(a, "FC_CorpseDress", 0)
+                    Bool needHeadImmediate = headFill && headFill != RetiredHead() && !IsBeast(a) && !a.IsEquipped(headFill) && (needMask == 2 || (needMask == 3 && cDress == 2))
+                    If needHeadImmediate && dressedCount < 8
+                        handed = DressDispatch(a, false, 2, abUrgent)
+                        If handed > 0
+                            dressedCount += 1
+                        EndIf
+                    Else
+                        dead = JoinId(dead, pair[0] + ":" + needMask)
+                    EndIf
                 ElseIf dressedCount < 8
                     handed = DressDispatch(a, false, needMask, abUrgent)
                     If handed > 0
@@ -2752,11 +2877,31 @@ Function DressRequested(Bool abUrgent = false)
         String[] corpses = StringUtil.Split(dead, "|")
         k = 0
         While k < corpses.Length && dressedCount < 8
-            Actor c = Game.GetFormEx(corpses[k] as Int) as Actor
-            If c && StorageUtil.GetIntValue(c, "FC_CorpseDress") == 1 && c.Is3DLoaded() && !c.IsEquipped(Interior)
-                If DressDispatch(c, true, 1, abUrgent) > 0
-                    StorageUtil.SetIntValue(c, "FC_CorpseDress", 2)
-                    dressedCount += 1
+            String[] cpair = StringUtil.Split(corpses[k], ":")
+            Int cfid = cpair[0] as Int
+            Int cNeed = 3
+            If cpair.Length >= 2
+                Int cparsed = cpair[1] as Int
+                If cparsed > 0 && cparsed <= 3
+                    cNeed = cparsed
+                EndIf
+            EndIf
+            Actor c = Game.GetFormEx(cfid) as Actor
+            If c && StorageUtil.GetIntValue(c, "FC_CorpseDress") == 1 && c.Is3DLoaded()
+                Bool missBody = !c.IsEquipped(Interior)
+                Bool missHead = headFill && headFill != RetiredHead() && !IsBeast(c) && !c.IsEquipped(headFill)
+                Int corpNeed = 0
+                If missBody && Math.LogicalAnd(cNeed, 1) != 0
+                    corpNeed += 1
+                EndIf
+                If missHead && Math.LogicalAnd(cNeed, 2) != 0
+                    corpNeed += 2
+                EndIf
+                If corpNeed > 0
+                    If DressDispatch(c, false, corpNeed, abUrgent) > 0
+                        StorageUtil.SetIntValue(c, "FC_CorpseDress", 2)
+                        dressedCount += 1
+                    EndIf
                 EndIf
             EndIf
             k += 1
@@ -2935,7 +3080,8 @@ Function Dress(Actor akActor, Bool abForce = false, Bool abNoHead = false, Int a
         EndIf
     EndIf
     If needHead && headFill && headFill != RetiredHead()
-        If !TrySeatHead(akActor)
+        Int hs = TrySeatHeadStatus(akActor)
+        If hs < 0
             doneMask = Math.LogicalOr(doneMask, 2)
         EndIf
     EndIf
@@ -3791,7 +3937,8 @@ Function TrunkLiftPass()
         If who
             If liftAt[i] > 0.0 && now >= liftAt[i]
                 liftAt[i] = -(now + 0.85)
-                If !who.IsDisabled() && !who.IsDeleted()
+                Cell pc = who.GetParentCell()
+                If !who.IsDisabled() && !who.IsDeleted() && who.Is3DLoaded() && pc && pc.IsAttached()
                     who.StopTranslation()
                     who.SetVehicle(None)
                     who.SetRestrained(false)
@@ -3799,11 +3946,15 @@ Function TrunkLiftPass()
                     who.ForceAddRagdollToWorld()
                     who.ApplyHavokImpulse(0.0, 0.0, 1.0, LiftForce)
                     Debug.Trace("[FleshCore] blast lift: " + who + " thrown up at " + LiftForce)
+                Else
+                    lifter[i] = None
+                    liftAt[i] = 0.0
                 EndIf
             ElseIf liftAt[i] < 0.0 && now >= (-liftAt[i])
                 lifter[i] = None
                 liftAt[i] = 0.0
-                If !who.IsDisabled() && !who.IsDeleted() && who.IsDead()
+                Cell pc2 = who.GetParentCell()
+                If !who.IsDisabled() && !who.IsDeleted() && who.IsDead() && who.Is3DLoaded() && pc2 && pc2.IsAttached()
                     who.StopTranslation()
                     who.SetVehicle(None)
                     who.SetRestrained(false)
