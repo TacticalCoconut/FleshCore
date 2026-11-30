@@ -1,6 +1,6 @@
 # FleshCore - developer reference
 
-*FleshCore Beta v0.2.0 · this file ships in the mod folder*
+*FleshCore Beta v0.2.1 · this file ships in the mod folder*
 
 FleshCore voxelises playable-race actors into lattices of cells,
 forged at runtime from each actor's own meshes, and removes the cells a wound reaches; the
@@ -53,7 +53,7 @@ a registry rule, a trigger row and a `WhyNot` line - about a hundred and twenty 
 | function | returns | meaning |
 |---|---|---|
 | `IsInstalled()` | Bool | `FleshCore.esp` is in the load order |
-| `VersionString()` | String | the engine's version, e.g. `"0.2.0 Beta"`, queried from `FL_Native.GetVersionString()`, with `FleshCore.version.txt` as the fallback; `""` if the SKSE plugin did not load |
+| `VersionString()` | String | the engine's version, e.g. `"0.2.1 Beta"`, queried from `FL_Native.GetVersionString()`, with `FleshCore.version.txt` as the fallback; `""` if the SKSE plugin did not load |
 | `CoreActive()` | Bool | the engine is armed. False for the first second or two of a session |
 | `Has(String feature)` | Bool | this build carries the feature token - see below |
 | `Features()` | String | all tokens, space-separated |

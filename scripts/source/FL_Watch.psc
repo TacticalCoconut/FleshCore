@@ -814,7 +814,7 @@ Int Function DropSpell(Int localId)
 EndFunction
 
 Bool Function IsBeast(Actor a)
-    {Argonian, Khajiit, or modded beast race (vanilla IDs, ActorTypeBeast, or EditorID/name).}
+    {Argonian, Khajiit, or modded beast race (vanilla IDs, IsBeastRace, or EditorID/name).}
     If !a
         Return false
     EndIf
@@ -824,7 +824,7 @@ Bool Function IsBeast(Actor a)
         beast2 = Game.GetFormFromFile(0x0008883A, "Skyrim.esm") as Race  ; Argonian vampire
         beast3 = Game.GetFormFromFile(0x00013745, "Skyrim.esm") as Race  ; Khajiit
         beast4 = Game.GetFormFromFile(0x00088845, "Skyrim.esm") as Race  ; Khajiit vampire
-        beastKeyword = Game.GetFormFromFile(0x00013794, "Skyrim.esm") as Keyword
+        beastKeyword = Game.GetFormFromFile(0x000D61D1, "Skyrim.esm") as Keyword  ; IsBeastRace
     EndIf
     Race rc = a.GetRace()
     If !rc

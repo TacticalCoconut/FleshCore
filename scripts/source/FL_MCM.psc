@@ -282,7 +282,7 @@ Event OnPageReset(String a_page)
         EndIf
         _oidEngine = AddTextOption("Engine (SKSE plugin)", engine, OPTION_FLAG_DISABLED)
 
-        _oidScripts = AddTextOption("Scripts", "0.2.0 Beta", OPTION_FLAG_DISABLED)
+        _oidScripts = AddTextOption("Scripts", "0.2.1 Beta", OPTION_FLAG_DISABLED)
 
         ; The plugin is proven by resolving a record out of it rather than by
         ; asking whether a file exists: a plugin present but not ENABLED

@@ -57,7 +57,7 @@ String Function InstalledPluginName(Int aiIndex) Global
 EndFunction
 
 String Function VersionString() Global
-    {The engine's own version, e.g. "0.2.0 Beta", queried from FL_Native with
+    {The engine's own version, e.g. "0.2.1 Beta", queried from FL_Native with
      FleshCore.version.txt fallback. "" means the SKSE plugin did not load.}
     If FL_Native.IsReady()
         String nv = FL_Native.GetVersionString()
@@ -1523,6 +1523,12 @@ Int Function ConsumeShard(String caller, ObjectReference akShard, Actor akBy) Gl
         Return -1
     EndIf
     If !akShard || ShardProvenance(akShard) == "" || StorageUtil.GetIntValue(akShard, "FC_consumed", 0) != 0
+        Return -4
+    EndIf
+    ; FC_prov is kept by FormID, and the engine reuses a deleted reference's
+    ; FormID: a reference that is not one of our pieces is never deleted here.
+    If !(akShard as FL_Chunk) && !FL_Chunk.IsPieceRef(akShard)
+        Debug.Trace("[FleshCore] ConsumeShard: " + akShard + " is not one of FleshCore's pieces -- left alone")
         Return -4
     EndIf
     StorageUtil.SetIntValue(akShard, "FC_consumed", 1)

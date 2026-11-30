@@ -1029,12 +1029,12 @@ struct SKSEPluginVersionData {
 // ONE VERSION, WRITTEN ONCE.
 //
 // The load banner and the plugin version data both come from these macros:
-// the banner shows major.minor.patch and the release tag ("0.2.0 Beta"), and
+// the banner shows major.minor.patch and the release tag ("0.2.1 Beta"), and
 // pluginVersion packs major, minor and patch. Keeping them side by side
 // keeps a log's first line naming the build that wrote it.
 #define FC_VER_MAJOR 0
 #define FC_VER_MINOR 2
-#define FC_VER_PATCH 0
+#define FC_VER_PATCH 1
 #define FC_STR2(x) #x
 #define FC_STR(x) FC_STR2(x)
 #define FC_VERSION FC_STR(FC_VER_MAJOR) "." FC_STR(FC_VER_MINOR) "." FC_STR(FC_VER_PATCH) " Beta"
@@ -3954,9 +3954,9 @@ static void PanelKeepHidden()
 // it. One line, pipe-separated, because FL_Watch already splits on '|' and the
 // idiom is not worth inventing twice:
 //
-//     0.2.0 Beta|panel ready
-//     0.2.0 Beta|panel off in the config
-//     0.2.0 Beta|PrismaUI is not installed
+//     0.2.1 Beta|panel ready
+//     0.2.1 Beta|panel off in the config
+//     0.2.1 Beta|PrismaUI is not installed
 //
 // A missing file means the DLL did not load at all, which is itself the most
 // useful thing the MCM could tell anyone.

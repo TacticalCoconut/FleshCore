@@ -18,10 +18,11 @@ Event OnEffectStart(Actor akTarget, Actor akCaster)
     EndIf
 
     ; Only a grinder this spell made carries FL_GrinderSpawned, and only such a
-    ; grinder is ever removed here.
+    ; grinder is ever removed here. Both are kept by FormID, which the engine
+    ; reuses once a reference is gone, so its record is checked too.
     ObjectReference oldGrinder = StorageUtil.GetFormValue(None, "FL_GrinderActive") as ObjectReference
     If oldGrinder != None
-        If StorageUtil.GetIntValue(oldGrinder, "FL_GrinderSpawned", 0) != 0
+        If StorageUtil.GetIntValue(oldGrinder, "FL_GrinderSpawned", 0) != 0 && oldGrinder.GetBaseObject() == GrinderActivator && !(oldGrinder as Actor)
             oldGrinder.DisableNoWait()
             oldGrinder.Delete()
         EndIf

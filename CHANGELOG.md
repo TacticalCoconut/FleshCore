@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1 Beta
+
+- Fixed cut heads being hollow: every head was treated as a Khajiit or Argonian head, so none was filled with skull and brain.
+- Clearing old pieces off the ground no longer removes someone else who was given an old piece's ID. Only FleshCore's own pieces are removed; `ConsumeShard` and Spawn Grinder check this too.
+
 ## v0.2.0 Beta
 
 ### New
