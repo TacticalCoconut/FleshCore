@@ -100,6 +100,18 @@ struct BuildStat {
     int  normals    = 0;       // accessories given normals and tangents (FT col 4)
     int  dedup      = 0;       // duplicate accessory shapes dropped (FT col 5)
     const char* why = nullptr; // why the last Build returned nothing (null when it built a piece)
+    // HOW FAR THE PIECE REACHES BELOW ITS ORIGIN, for the placer's floor rule
+    // (flesh.cpp PlaceOne). Every corner of every collision box this build
+    // wrote, in the piece's own root frame -- the frame the placer puts at its
+    // spawn point -- as pairs (z, distance from the vertical through the
+    // origin), and the boxes' convex radius in game units. Reset with the rest
+    // of this struct when a build starts and filled when its collision is
+    // computed, so a build refused before that leaves it empty, but one refused
+    // after it (a shape with no vertices or no triangles, or more than 65,535
+    // of either, or a skin block that does not fit its records) can leave it
+    // filled: read it only when the build returned a piece.
+    std::vector<float> hullZH;
+    float hullRadius = 0.0f;
 };
 BuildStat LastBuild();
 
@@ -210,6 +222,31 @@ void SetGoreTextures(const std::string& diffuse, const std::string& normal);
 // Build the file. Empty return means refused: degenerate, implausibly large,
 // or too many shapes to be one object.
 std::vector<std::uint8_t> Build(const Chunk& c, float* massOut);
+
+// Articulated multi-joint shard: live-pose NiNode hierarchy +
+// per-bone bhkRigidBody (L19, Q3) + bhkRagdollConstraint / bhkLimitedHingeConstraint +
+// multi-bone BSDismemberSkinInstance / NiSkinData / NiSkinPartition.
+// Vertices in c.shapes must carry indices 0..(pose.bones.size()-1) in their skinning
+// bytes; falls back to Build() if fewer than 2 bones survive.
+struct ArticBone {
+    std::string name;
+    int   part = 0;                       // flesh::Part (1..15)
+    int   parent = -1;                    // index into bones[] (-1 for root)
+    float bindR[9] = {1,0,0, 0,1,0, 0,0,1};
+    float bindT[3] = {0,0,0};
+    float liveR[9] = {1,0,0, 0,1,0, 0,0,1};
+    float liveT[3] = {0,0,0};
+    float pivotW[3] = {0,0,0};
+    bool  hasPivotW = false;
+};
+struct ArticPose {
+    float spawnR[9] = {1,0,0, 0,1,0, 0,0,1};
+    std::vector<ArticBone> bones;
+};
+std::vector<std::uint8_t> BuildArticulated(const Chunk& c, const ArticPose& pose,
+                                           float* massOut,
+                                           int* outBones = nullptr,
+                                           int* outJoints = nullptr);
 
 // Shared with the engine side so both agree on where a vertex is.
 void PosOf(const std::uint8_t* rec, std::uint64_t desc, float out[3]);

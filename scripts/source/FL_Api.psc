@@ -240,7 +240,15 @@ Bool Function Wound(Actor akActor, String kind) Global
 EndFunction
 
 Bool Function Restore(Actor akActor) Global
-    {Put every piece of them back. Self-delivery.}
+    {Put every piece of them back. Self-delivery. Clear sever-watch
+     synchronously before the restore cast so an immediate Resurrect()
+     cannot race against the async FL_Restored ModEvent.}
+    If akActor
+        FL_Watch w = Game.GetFormFromFile(0x00000835, "FleshCore.esp") as FL_Watch
+        If w
+            w.ClearSeverWatchFor(akActor)
+        EndIf
+    EndIf
     Return Cast(akActor, 0x0000087E)
 EndFunction
 
@@ -1531,11 +1539,16 @@ Int Function ConsumeShard(String caller, ObjectReference akShard, Actor akBy) Gl
     If akBy
         akBy.SendModEvent("FL_ShardConsumed", akShard.GetFormID() + "|" + rest + "|" + caller, 0.0)
     EndIf
+    FL_Native.NotifyShardConsumed(akShard.GetFormID())
     FL_Chunk ch = akShard as FL_Chunk
     If ch
         ch.Consume()
     Else
-        akShard.Disable(true)
+        If !akShard.IsDisabled() && !akShard.IsDeleted()
+            akShard.DisableNoWait()
+        EndIf
+        StorageUtil.UnsetStringValue(akShard, "FC_prov")
+        StorageUtil.UnsetIntValue(akShard, "FC_mark")
         akShard.Delete()
     EndIf
     Return 0

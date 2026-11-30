@@ -89,6 +89,15 @@ Bool Function RequestPower(Bool abOn)
     Return abOn
 EndFunction
 
+Bool Function IsPowered()
+    If _pending == 1
+        Return true
+    ElseIf _pending == 0
+        Return false
+    EndIf
+    Return IsOn()
+EndFunction
+
 Bool Function TogglePower()
     Bool wantOn = (_power == GRINDER_OFF || _power == GRINDER_RAMPDOWN)
     If _pending == 1
@@ -96,7 +105,8 @@ Bool Function TogglePower()
     ElseIf _pending == 0
         wantOn = true
     EndIf
-    Return RequestPower(wantOn)
+    RequestPower(wantOn)
+    Return true
 EndFunction
 
 Bool Function IsInContactZone(Actor akActor)
@@ -141,9 +151,11 @@ Event OnActivate(ObjectReference akActionRef)
         Return
     EndIf
     If TogglePower()
-        Debug.Notification("The grinder clanks and starts to turn.")
-    Else
-        Debug.Notification("The grinder winds down.")
+        If IsPowered()
+            Debug.Notification("The grinder clanks and starts to turn.")
+        Else
+            Debug.Notification("The grinder winds down.")
+        EndIf
     EndIf
 EndEvent
 

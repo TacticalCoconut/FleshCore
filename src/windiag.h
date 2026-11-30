@@ -96,6 +96,9 @@ void OnGameThread();
 // never while another thread is held suspended.
 void DescribeAddress(const void* p, char* out, std::size_t n);
 
+// Lock-free count of DXGI Present calls observed by the swap-chain probe (0 before first Present).
+long PresentCount();
+
 // ---- test helper, not used by flesh.cpp ----------------------------------
 // The import-table walk the D3D probe uses, exposed so it can also run
 // it against SkyrimSE.exe read from DISK (fileLayout = true: RVAs are mapped

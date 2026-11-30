@@ -251,14 +251,9 @@ Int Function MarkOn(Actor who) global
     {What mark is this target wearing, packed as kind * 10 + heaviest variant,
      or -1 for none.
 
-     Asked ONCE PER WOUND rather than once per shard. Reading six overlay node
-     properties is six native calls, and FL_Watch's placement loop is the exact
-     window between the blow landing and the first piece appearing -- the one
-     FleshCore works to keep short. Thirty calls in it to
-     answer the same question five times would be a poor trade.
-
-     Kind is taken from the heaviest layer, so a target marked with more than
-     one kind wears whichever was applied deepest.}
+     Scans all 4 overlay areas (body, hands, feet, face) and falls back to
+     LagFile() / SlotsKey() when NiOverride's deferred node write has not yet
+     propagated.}
     If who == None || !PaintReady()
         Return -1
     EndIf
@@ -269,30 +264,78 @@ Int Function MarkOn(Actor who) global
     Int best = -1
     Int bestKind = -1
     Int top = c.TopKind()
-    Int n = LayerCount(BODY())
-    Int i = 0
-    While i < n
-        String cur = NiOverride.GetNodePropertyString(who, false, NodeName(BODY(), i), 9, 0)
-        Int v = 0
-        While v < c.SkinVariants
-            ; A layer holds one texture, so the first kind it matches is the only
-            ; one: the kind loop stops there.
-            Int k = 0
-            While k <= top
-                If c.HasKind(k) && cur == c.SkinFor(k, v)
-                    If v > best
-                        best = v
-                        bestKind = k
+    Float now = Utility.GetCurrentRealTime()
+    Int myId = who.GetFormID()
+    Int area = 0
+    While area < 4
+        Int lagWho = JsonUtil.GetIntValue(LagFile(), "who" + area, 0)
+        Int lagLayer = JsonUtil.GetIntValue(LagFile(), "layer" + area, -1)
+        String lagTex = JsonUtil.GetStringValue(LagFile(), "tex" + area, "")
+        Float lagAge = now - JsonUtil.GetFloatValue(LagFile(), "at" + area, 0.0)
+        Bool areaLag = (lagWho == myId && lagAge >= 0.0 && lagAge < LagWindow())
+        Int n = LayerCount(area)
+        Int i = 0
+        While i < n
+            String cur = NiOverride.GetNodePropertyString(who, false, NodeName(area, i), 9, 0)
+            If areaLag && lagLayer == i && !OwnedTex(c, cur)
+                cur = lagTex
+            EndIf
+            Int v = 0
+            While v < c.SkinVariants
+                ; A layer holds one texture, so the first kind it matches is the only
+                ; one: the kind loop stops there.
+                Int k = 0
+                While k <= top
+                    If c.HasKind(k) && cur == c.SkinFor(k, v)
+                        If v > best
+                            best = v
+                            bestKind = k
+                        EndIf
+                        k = top + 1
+                    Else
+                        k += 1
                     EndIf
-                    k = top + 1
-                Else
-                    k += 1
-                EndIf
+                EndWhile
+                v += 1
             EndWhile
-            v += 1
+            i += 1
         EndWhile
-        i += 1
+        area += 1
     EndWhile
+    If best < 0
+        Int ns = StorageUtil.IntListCount(who, SlotsKey())
+        Int si = 0
+        While si < ns
+            Int slot = StorageUtil.IntListGet(who, SlotsKey(), si)
+            Int sArea = slot / 100 - 1
+            Int sLayer = slot % 100
+            If sArea >= 0 && sArea < 4 && sLayer >= 0 && sLayer < LayerCount(sArea)
+                String cur2 = NiOverride.GetNodePropertyString(who, false, NodeName(sArea, sLayer), 9, 0)
+                If RecentlyPainted(who, LagWindow()) || cur2 == "" || cur2 == DefaultOverlay()
+                    String recTex = StorageUtil.GetStringValue(who, TexKey(slot), "")
+                    If recTex != ""
+                        Int v2 = 0
+                        While v2 < c.SkinVariants
+                            Int k2 = 0
+                            While k2 <= top
+                                If c.HasKind(k2) && recTex == c.SkinFor(k2, v2)
+                                    If v2 > best
+                                        best = v2
+                                        bestKind = k2
+                                    EndIf
+                                    k2 = top + 1
+                                Else
+                                    k2 += 1
+                                EndIf
+                            EndWhile
+                            v2 += 1
+                        EndWhile
+                    EndIf
+                EndIf
+            EndIf
+            si += 1
+        EndWhile
+    EndIf
     If best < 0
         Return -1
     EndIf
@@ -323,7 +366,7 @@ Bool Function CoatSkin(ObjectReference what, Int kind, Int level) global
      4-5 heavy. The fill texture is baked into an effect shader record, so
      carrying all six would be twelve records to express a difference nobody
      can see on a piece the size of a hand.}
-    If what == None
+    If !what || !what.Is3DLoaded() || what.IsDisabled() || what.IsDeleted()
         Return false
     EndIf
     DC_Core c = Core()
@@ -377,7 +420,7 @@ Bool Function Coat(ObjectReference what, Int kind) global
      Duration is NEGATIVE, which the engine reads as forever. It is not written
      to the co-save, so a reload still clears it -- which is the behaviour
      this service wants, and nothing here may undo it.}
-    If what == None
+    If !what || !what.Is3DLoaded() || what.IsDisabled() || what.IsDeleted()
         Return false
     EndIf
     DC_Core c = Core()
@@ -1861,6 +1904,8 @@ Bool Function WashStep(Actor who, Float afAlphaDrop = 0.22) global
     MigrateSlots(who)
     Bool female = IsFemale(who)
     Bool touched = false
+    Float now = Utility.GetCurrentRealTime()
+    Int myId = who.GetFormID()
     Int i = StorageUtil.IntListCount(who, SlotsKey()) - 1
     While i >= 0
         Int slot = StorageUtil.IntListGet(who, SlotsKey(), i)
@@ -1869,7 +1914,18 @@ Bool Function WashStep(Actor who, Float afAlphaDrop = 0.22) global
         If area >= 0 && area < 4 && layer >= 0 && layer < LayerCount(area)
             String node = NodeName(area, layer)
             String cur = NiOverride.GetNodePropertyString(who, false, node, 9, 0)
-            If OwnedTex(c, cur)
+            Bool owned = OwnedTex(c, cur)
+            If !owned && (cur == "" || cur == DefaultOverlay())
+                Int lagWho = JsonUtil.GetIntValue(LagFile(), "who" + area, 0)
+                Int lagLayer = JsonUtil.GetIntValue(LagFile(), "layer" + area, -1)
+                String lagTex = JsonUtil.GetStringValue(LagFile(), "tex" + area, "")
+                Float lagAge = now - JsonUtil.GetFloatValue(LagFile(), "at" + area, 0.0)
+                If (lagWho == myId && lagLayer == layer && lagAge >= 0.0 && lagAge < LagWindow() && OwnedTex(c, lagTex)) \
+                   || RecentlyPainted(who, LagWindow())
+                    owned = true
+                EndIf
+            EndIf
+            If owned
                 Float curAlpha = StorageUtil.GetFloatValue(who, AlphaKey(slot), 0.75)
                 Float nextAlpha = curAlpha - afAlphaDrop
                 If nextAlpha > 0.03

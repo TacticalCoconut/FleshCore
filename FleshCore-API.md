@@ -377,7 +377,7 @@ middle of their left thigh; `WoundAt` lands at a world point (their nearest fles
 feed; the registry scalar scales the rate), `Vortex` and `AskState` are the rest of the verbs. Every call returns a
 **ticket** and the engine answers with `FL_Done` on the target about a tick later - from the game's own thread, one wound at a time, two per tick at most (dispatched in memory via `FC_Cmd` + `FC_Wake`). `immune` refuses a command (result 1); `vulnhp` and the scalar do **not** apply to commands: they are deliberate.
 
-## `FL_Native` - 25 frozen `Global Native` functions (`Scriptname FL_Native Native Hidden`)
+## `FL_Native` - 28 frozen `Global Native` functions (`Scriptname FL_Native Native Hidden`)
 
 Every actor lookup accepts `akActor.GetFormID()` as signed 32-bit `Int`, preserving bit 31 for `0xFF......` dynamic actors. Part-level functions take `aiPartIdx` in `1..15` (`FL_Api.PartBit`).
 
@@ -385,6 +385,7 @@ Every actor lookup accepts `akActor.GetFormID()` as signed 32-bit `Int`, preserv
 - **In-Memory Queue Drains (watcher-internal):** `PopWoundBatch()`, `PopEvent()`, `PopDressLine()`, `PopReviveLine()`
 - **Synchronous Body/Part Mirror:** `HasBody(aiActorFid)`, `IsBuiltWhole(aiActorFid)`, `GetWoundedCellCount(aiActorFid)`, `IsDismembered(aiActorFid)`, `GetPartsLostMask(aiActorFid)`, `GetPartsBornMask(aiActorFid)`, `GetPartIntegrityPct(aiActorFid, aiPartIdx)`, `GetPartLayersGoneMask(aiActorFid, aiPartIdx)`, `GetOwnFillFrac(aiActorFid)`, `HasSkullFill(aiActorFid)`, `GetBodyRemainStr(aiActorFid)`
 - **Blood and Fodder Overkill:** `GetBloodSplatterPct()` / `SetBloodSplatterPct(aiPct)` and `GetFodderOverkillPct()` / `SetFodderOverkillPct(aiPct)` read and change the player's own settings (`0..100`, saved with the HQ settings); `SetOverkillBonusPct(aiPct)` - see below.
+- **Pieces:** `GetPlacedShards(aiVictimFid)` lists the engine-placed pieces that are still out with their 3D loaded, as FormIDs separated by commas (`0` = every victim's); `GetShardPoseTelemetry(aiShardFid)` is a test reading of a jointed piece's joints against the pose it was cut in (`ok=1|...`, or `ok=0`; for tests, not for gameplay use); `NotifyShardConsumed(aiShardFid)` tells the engine a piece is gone (`FL_Api.ConsumeShard` calls it).
 
 ### Fodder Overkill bonus - raise the chance without touching the player's setting
 
@@ -439,7 +440,7 @@ Every piece carries `victimId|part|layers|cells|section` under `FC_prov`; `Shard
 its readers give it back. `EnableShardActivation("MyMod", true)` lets pieces be activated; touching
 one sends `FL_ShardActivated` from the actor who touched it; **the condition is yours**  - 
 werewolf form, a ring, a faction - and `ConsumeShard("MyMod", piece, by)` takes it (sends
-`FL_ShardConsumed`, runs the piece's own undertaker). A piece nobody consumes lives its 45 s (a
+`FL_ShardConsumed`, runs the piece's own undertaker; the call returns at once and the piece goes a moment later). A piece nobody consumes lives its 45 s (a
 severed section 300 s) -- or less: the cfg's `LP maxLive shardLife sectionLife` row
 (default `LP 35 45 300`) caps how many pieces lie about at once, every victim's together, and the
 OLDEST are deleted first when a new piece is born over the cap. The HQ's **Pieces kept

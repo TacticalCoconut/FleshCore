@@ -31,3 +31,6 @@ Function SetBloodSplatterPct(Int aiPct) Global Native
 Int Function GetFodderOverkillPct() Global Native
 Function SetFodderOverkillPct(Int aiPct) Global Native
 Function SetOverkillBonusPct(Int aiPct) Global Native
+String Function GetPlacedShards(Int aiVictimFid) Global Native
+String Function GetShardPoseTelemetry(Int aiShardFid) Global Native
+Function NotifyShardConsumed(Int aiShardFid) Global Native
