@@ -1085,12 +1085,17 @@ Function ClearPastCap(Int cap, Int maxClears) global
                 och.Evict(0.05 + 0.05 * ((guard - 1) % 8))
             Else
                 ; No longer a FleshCore piece (script gone) but still a reference:
-                ; the plain undertaker, no fade.
+                ; the plain undertaker, no fade -- for one of our own pieces only.
+                ; An entry can outlive its piece, and the engine reuses a deleted
+                ; reference's FormID, so the entry may name somebody else by now:
+                ; that one is dropped from the ring and left alone.
                 ObjectReference oref = oldest as ObjectReference
-                If oref
+                If IsPieceRef(oref)
                     oref.Disable(false)
                     StorageUtil.UnsetIntValue(oref, "FC_mark")
                     oref.Delete()
+                Else
+                    Debug.Trace("[FleshCore] piece ring: " + oldest + " is not one of FleshCore's pieces (a reused FormID) -- dropped, left alone")
                 EndIf
             EndIf
         EndIf
@@ -1098,6 +1103,20 @@ Function ClearPastCap(Int cap, Int maxClears) global
         ; the loop re-tests the count, so a ring of dead references drains
         ; rather than spins, and `guard` bounds it either way.
     EndWhile
+EndFunction
+
+Bool Function IsPieceRef(ObjectReference akRef) global
+    {True for a reference made from one of FleshCore's own piece records --
+     FL_ChunkList (0x800), the Activators FL_Chunk00 to FL_Chunk63 that the
+     watcher and the engine place -- and never for an actor.}
+    If !akRef || (akRef as Actor)
+        Return false
+    EndIf
+    FormList pool = Game.GetFormFromFile(0x00000800, FL_Api.InstalledPluginName(0)) as FormList
+    If !pool
+        Return false
+    EndIf
+    Return pool.HasForm(akRef.GetBaseObject())
 EndFunction
 
 Function LeavePieceRing()
